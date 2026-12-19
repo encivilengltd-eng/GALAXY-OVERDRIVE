@@ -1,0 +1,6 @@
+{
+  "name": "Galaxy Overdrive",
+  "description": "Fast-paced 2D deep-space arcade starfighter shooter featuring 3 starship classes, procedural Web Audio SFX, hyper-dash, EMP Nova pulses, homing missiles, permanent hangar upgrades, and multi-phase Dreadnought boss battles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
