@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Play, Shield, Wrench, Zap } from 'lucide-react';
+import { Play, Shield, Trophy, Users, Wrench, Zap } from 'lucide-react';
 import { SHIP_LIST, SHIP_SPECS } from '../game/ships';
 import { PilotProfile, ShipId } from '../game/types';
 import { ShipPreviewSvg } from './ShipPreviewSvg';
@@ -10,14 +10,18 @@ interface TitleOverlayProps {
   profile: PilotProfile;
   onSelectShip: (shipId: ShipId) => void;
   onStartGame: () => void;
+  onOpenMultiplayer: () => void;
   onOpenHangar: () => void;
+  onOpenPilotWall: () => void;
 }
 
 export function TitleOverlay({
   profile,
   onSelectShip,
   onStartGame,
+  onOpenMultiplayer,
   onOpenHangar,
+  onOpenPilotWall,
 }: TitleOverlayProps) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -119,7 +123,7 @@ export function TitleOverlay({
           </p>
 
           {/* Primary & Secondary Launch Actions */}
-          <div className="mt-7 flex flex-wrap items-center gap-3.5">
+          <div className="mt-7 flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={onStartGame}
@@ -131,11 +135,29 @@ export function TitleOverlay({
 
             <button
               type="button"
+              onClick={onOpenMultiplayer}
+              className="inline-flex items-center gap-2 px-5 py-3.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/60 text-sky-200 font-semibold text-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+            >
+              <Users className="w-4 h-4 text-sky-400" />
+              <span>Co-Op Multiplayer</span>
+            </button>
+
+            <button
+              type="button"
               onClick={onOpenHangar}
               className="inline-flex items-center gap-2 px-5 py-3.5 rounded-lg bg-[#0E1628]/90 hover:bg-[#16223D] border border-slate-700/80 text-slate-100 font-semibold text-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-400"
             >
               <Wrench className="w-4 h-4 text-amber-400" />
-              <span>Hangar & Recharge Bay</span>
+              <span>Hangar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenPilotWall}
+              className="inline-flex items-center gap-2 px-5 py-3.5 rounded-lg bg-[#0E1628]/90 hover:bg-[#16223D] border border-amber-400/40 text-amber-200 font-semibold text-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            >
+              <Trophy className="w-4 h-4 text-amber-400" />
+              <span>Pilot Wall</span>
             </button>
           </div>
 

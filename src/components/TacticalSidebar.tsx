@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Flame, Shield, Zap } from 'lucide-react';
+import type { MpRoomSnapshot } from '../game/multiplayerTypes';
 import { SHIP_SPECS } from '../game/ships';
 import { HudSnapshot, PermanentUpgrades, ShipId } from '../game/types';
 
@@ -11,6 +12,8 @@ interface TacticalSidebarProps {
   upgrades: PermanentUpgrades;
   autoFire: boolean;
   isPlaying: boolean;
+  mpRoom?: MpRoomSnapshot | null;
+  mpLocalPlayerId?: string | null;
   onToggleAutoFire: () => void;
   onTriggerDash: () => void;
   onTriggerNova: () => void;
@@ -22,6 +25,8 @@ export function TacticalSidebar({
   upgrades,
   autoFire,
   isPlaying,
+  mpRoom,
+  mpLocalPlayerId,
   onToggleAutoFire,
   onTriggerDash,
   onTriggerNova,
@@ -117,6 +122,50 @@ export function TacticalSidebar({
           </div>
         )}
       </div>
+
+      {/* Live Co-Op Squadron Roster */}
+      {mpRoom && (
+        <div className="space-y-2.5 pb-4 border-b border-slate-800/80">
+          <div className="flex items-baseline justify-between">
+            <span className="text-xs font-semibold text-slate-300">
+              Squadron · {mpRoom.code}
+            </span>
+            <span className="text-[11px] font-mono tabular-nums text-amber-400">
+              Team {mpRoom.teamScore.toLocaleString()}
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {mpRoom.players.map((pl) => {
+              const isMe = pl.id === mpLocalPlayerId;
+              return (
+                <div
+                  key={pl.id}
+                  className="px-2.5 py-2 rounded-lg bg-[#10182A] border border-slate-800/90 text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold truncate" style={{ color: pl.color }}>
+                      {pl.name} {isMe ? '(You)' : ''}
+                    </span>
+                    <span
+                      className={`font-mono shrink-0 ${
+                        !pl.alive ? 'text-rose-400 font-semibold' : 'text-emerald-400'
+                      }`}
+                    >
+                      {!pl.alive
+                        ? `Down ${Math.round(pl.reviveProgress * 100)}%`
+                        : `HP ${pl.hp}/${pl.maxHp}`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between font-mono tabular-nums text-slate-400 mt-0.5">
+                    <span>SH {pl.shield}/{pl.maxShield}</span>
+                    <span>{pl.kills} kills · {pl.score.toLocaleString()}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Hull, Shield & Reactor Energy Gauges */}
       <div className="space-y-3.5 pb-4 border-b border-slate-800/80">

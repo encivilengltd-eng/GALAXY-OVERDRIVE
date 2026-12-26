@@ -1,6 +1,7 @@
 export type GameScreen =
   | 'TITLE_MENU'
   | 'HANGAR'
+  | 'MP_LOBBY'
   | 'PLAYING'
   | 'WAVE_SHOP'
   | 'PAUSED'

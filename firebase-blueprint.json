@@ -1,0 +1,205 @@
+{
+  "entities": {
+    "PilotScore": {
+      "title": "PilotScore",
+      "description": "Public personal-best record on the Galaxy Overdrive Hall of Fame leaderboard wall. Contains no PII.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the pilot who owns this leaderboard entry."
+        },
+        "callsign": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "description": "Display callsign chosen by the pilot."
+        },
+        "shipId": {
+          "type": "string",
+          "enum": ["vanguard", "phantom", "aegis", "solaris", "tempest", "valkyrie"],
+          "description": "Starfighter class used for the record run."
+        },
+        "score": {
+          "type": "number",
+          "description": "Highest score achieved (0 to 10000000)."
+        },
+        "wave": {
+          "type": "number",
+          "description": "Highest level reached (1 to 999)."
+        },
+        "kills": {
+          "type": "number",
+          "description": "Total hostiles destroyed in the record run or career."
+        },
+        "bossesDefeated": {
+          "type": "number",
+          "description": "Commanders defeated (0 to 10000)."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "description": "Always 'public' so list queries stay explicitly scoped."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was first posted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "callsign",
+        "shipId",
+        "score",
+        "wave",
+        "kills",
+        "bossesDefeated",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WallPost": {
+      "title": "WallPost",
+      "description": "Public message posted to the Galaxy Overdrive Pilot Wall for squadron callouts, high-score notes, and Co-Op room invites.",
+      "type": "object",
+      "properties": {
+        "authorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the verified pilot who authored the post."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "description": "Public callsign displayed beside the message."
+        },
+        "shipId": {
+          "type": "string",
+          "enum": ["vanguard", "phantom", "aegis", "solaris", "tempest", "valkyrie"],
+          "description": "Author's active starfighter class."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Short plain-text message or tactical callout."
+        },
+        "bestScore": {
+          "type": "number",
+          "description": "Author's personal best score shown alongside the post."
+        },
+        "bestWave": {
+          "type": "number",
+          "description": "Author's highest wave reached."
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]*$",
+          "description": "Optional active Co-Op room code so pilots can join directly."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "description": "Always 'public' so list queries stay explicitly scoped."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the post was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the post was last edited."
+        }
+      },
+      "required": [
+        "authorId",
+        "authorName",
+        "shipId",
+        "message",
+        "bestScore",
+        "bestWave",
+        "roomCode",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PrivatePilotProfile": {
+      "title": "PrivatePilotProfile",
+      "description": "Owner-only cloud backup of permanent ship upgrades and pilot records.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "callsign": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "selectedShip": {
+          "type": "string",
+          "enum": ["vanguard", "phantom", "aegis", "solaris", "tempest", "valkyrie"]
+        },
+        "highScore": { "type": "number" },
+        "bestWave": { "type": "number" },
+        "bankedScore": { "type": "number" },
+        "totalKills": { "type": "number" },
+        "runsPlayed": { "type": "number" },
+        "upgrades": {
+          "type": "object",
+          "description": "Upgrade levels (weapon, speed, hull, shield, dash) each between 0 and 5."
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "callsign",
+        "selectedShip",
+        "highScore",
+        "bestWave",
+        "bankedScore",
+        "totalKills",
+        "runsPlayed",
+        "upgrades",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/pilot_scores/{userId}": {
+      "schema": { "$ref": "#/entities/PilotScore" },
+      "description": "Public personal-best records for the global Hall of Fame leaderboard wall (one doc per pilot)."
+    },
+    "/wall_posts/{postId}": {
+      "schema": { "$ref": "#/entities/WallPost" },
+      "description": "Public squadron messages and optional Co-Op room invites on the Pilot Wall."
+    },
+    "/users/{userId}/private/profile": {
+      "schema": { "$ref": "#/entities/PrivatePilotProfile" },
+      "description": "Owner-only private cloud save for permanent upgrades and pilot stats."
+    }
+  }
+}

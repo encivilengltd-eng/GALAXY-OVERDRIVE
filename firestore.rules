@@ -1,0 +1,202 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidShipId(shipId) {
+      return shipId is string && shipId in ['vanguard', 'phantom', 'aegis', 'solaris', 'tempest', 'valkyrie'];
+    }
+
+    function isValidUpgradeLevel(val) {
+      return val is number && val >= 0 && val <= 5;
+    }
+
+    function isValidUpgradesMap(upgrades) {
+      return upgrades is map
+        && upgrades.keys().hasAll(['weapon', 'speed', 'hull', 'shield', 'dash'])
+        && upgrades.keys().hasOnly(['weapon', 'speed', 'hull', 'shield', 'dash'])
+        && isValidUpgradeLevel(upgrades.weapon)
+        && isValidUpgradeLevel(upgrades.speed)
+        && isValidUpgradeLevel(upgrades.hull)
+        && isValidUpgradeLevel(upgrades.shield)
+        && isValidUpgradeLevel(upgrades.dash);
+    }
+
+    function isValidPilotScore(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'callsign', 'shipId', 'score', 'wave',
+          'kills', 'bossesDefeated', 'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'callsign', 'shipId', 'score', 'wave',
+          'kills', 'bossesDefeated', 'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.callsign is string && data.callsign.size() >= 1 && data.callsign.size() <= 16
+        && isValidShipId(data.shipId)
+        && data.score is number && data.score >= 0 && data.score <= 10000000
+        && data.wave is number && data.wave >= 1 && data.wave <= 999
+        && data.kills is number && data.kills >= 0 && data.kills <= 1000000
+        && data.bossesDefeated is number && data.bossesDefeated >= 0 && data.bossesDefeated <= 10000
+        && data.visibility is string && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWallPost(data) {
+      return data.keys().hasAll([
+          'authorId', 'authorName', 'shipId', 'message',
+          'bestScore', 'bestWave', 'roomCode', 'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'authorId', 'authorName', 'shipId', 'message',
+          'bestScore', 'bestWave', 'roomCode', 'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.authorId is string
+        && data.authorId == request.auth.uid
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 16
+        && isValidShipId(data.shipId)
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 240
+        && data.bestScore is number && data.bestScore >= 0 && data.bestScore <= 10000000
+        && data.bestWave is number && data.bestWave >= 1 && data.bestWave <= 999
+        && data.roomCode is string && data.roomCode.size() <= 6 && data.roomCode.matches('^[A-Z0-9]*$')
+        && data.visibility is string && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'callsign', 'selectedShip', 'highScore', 'bestWave',
+          'bankedScore', 'totalKills', 'runsPlayed', 'upgrades', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'callsign', 'selectedShip', 'highScore', 'bestWave',
+          'bankedScore', 'totalKills', 'runsPlayed', 'upgrades', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.callsign is string && data.callsign.size() >= 1 && data.callsign.size() <= 16
+        && isValidShipId(data.selectedShip)
+        && data.highScore is number && data.highScore >= 0 && data.highScore <= 10000000
+        && data.bestWave is number && data.bestWave >= 1 && data.bestWave <= 999
+        && data.bankedScore is number && data.bankedScore >= 0 && data.bankedScore <= 10000000
+        && data.totalKills is number && data.totalKills >= 0 && data.totalKills <= 10000000
+        && data.runsPlayed is number && data.runsPlayed >= 0 && data.runsPlayed <= 1000000
+        && isValidUpgradesMap(data.upgrades)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Global Hall of Fame Leaderboard Wall (public to signed-in pilots, owner-write only)
+    match /pilot_scores/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && existing().visibility == 'public';
+      allow list: if isSignedIn() && existing().visibility == 'public';
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidPilotScore(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPilotScore(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().visibility == existing().visibility
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'callsign', 'shipId', 'score', 'wave', 'kills', 'bossesDefeated', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(userId) && isOwner(userId);
+    }
+
+    // Squadron Community Message Wall (public to signed-in pilots, author-edit/delete only)
+    match /wall_posts/{postId} {
+      allow get: if isSignedIn() && isValidId(postId) && existing().visibility == 'public';
+      allow list: if isSignedIn() && existing().visibility == 'public';
+
+      allow create: if isVerified()
+        && isValidId(postId)
+        && isValidWallPost(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(postId)
+        && existing().authorId == request.auth.uid
+        && isValidWallPost(incoming())
+        && incoming().authorId == existing().authorId
+        && incoming().visibility == existing().visibility
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'authorName', 'shipId', 'message', 'bestScore', 'bestWave', 'roomCode', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(postId) && existing().authorId == request.auth.uid;
+    }
+
+    // Owner-Only Private Cloud Pilot Profile (no PII leaked, no list allowed)
+    match /users/{userId}/private/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'profile';
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && docId == 'profile'
+        && isValidPrivateProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && docId == 'profile'
+        && isValidPrivateProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'callsign', 'selectedShip', 'highScore', 'bestWave',
+          'bankedScore', 'totalKills', 'runsPlayed', 'upgrades', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isOwner(userId) && isValidId(userId) && docId == 'profile';
+    }
+  }
+}

@@ -1,5 +1,17 @@
 import { soundEngine } from './audio';
 import { getMissionSpec, MissionSpec } from './missions';
+import type { MultiplayerClient } from './multiplayerClient';
+import type {
+  MpBeamSpawn,
+  MpEnemyBulletSpawn,
+  MpPlayerShot,
+  MpPlayerSnapshot,
+  MpRoomSnapshot,
+  MpSpecialHazardSpawn,
+  MpStationSnapshot,
+  MpTickPayload,
+  ServerToClientMessage,
+} from './multiplayerTypes';
 import { SHIP_SPECS } from './ships';
 import {
   BossHudInfo,
@@ -187,6 +199,7 @@ interface FloatingText {
 }
 
 interface ChargingStation {
+  id: number;
   x: number;
   y: number;
   targetY: number;
@@ -195,9 +208,42 @@ interface ChargingStation {
   stayTimer: number;
   pulse: number;
   docked: boolean;
+  dockedPlayerIds: string[];
   shieldProgress: number;
   hullProgress: number;
   soundTickAccum: number;
+}
+
+interface RemotePlayerState {
+  id: string;
+  name: string;
+  color: string;
+  shipId: ShipId;
+  x: number;
+  y: number;
+  targetX: number;
+  targetY: number;
+  tilt: number;
+  targetTilt: number;
+  dashing: boolean;
+  hp: number;
+  maxHp: number;
+  shield: number;
+  maxShield: number;
+  alive: boolean;
+  reviveProgress: number;
+}
+
+interface RemoteShot {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  color: string;
+  length: number;
+  width: number;
+  isMissile?: boolean;
+  life: number;
 }
 
 interface PlayerState {
@@ -300,6 +346,35 @@ export class GalaxyEngine {
   private rings: ShockRing[] = [];
   private floatingTexts: FloatingText[] = [];
   private bossTelegraphText: string | null = null;
+
+  // Co-Op Multiplayer State
+  private mpEnabled = false;
+  private mpClient: MultiplayerClient | null = null;
+  private mpLocalPlayerId: string | null = null;
+  private mpLocalDowned = false;
+  private mpLocalReviveProgress = 0;
+  private mpStateSendAccum = 0;
+  private mpReviveSendAccum = 0;
+  private mpTeamScore = 0;
+  private mpReviveTargetId: string | null = null;
+  private mpRemotePlayers = new Map<string, RemotePlayerState>();
+  private mpRemoteShots: RemoteShot[] = [];
+  private mpEnemyTargets = new Map<
+    number,
+    {
+      x: number;
+      y: number;
+      rot: number;
+      aimAngle: number;
+      hp: number;
+      maxHp: number;
+      chargeTimer: number;
+      specialTelegraph: number;
+      freezeTimer: number;
+      flash: number;
+    }
+  >();
+  private mpAsteroidPts = new Map<number, Array<{ x: number; y: number }>>();
 
   constructor(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
     this.canvas = canvas;
@@ -464,6 +539,529 @@ export class GalaxyEngine {
     this.emitHud();
   }
 
+  public isMultiplayerActive(): boolean {
+    return this.mpEnabled;
+  }
+
+  public disableMultiplayer(): void {
+    this.mpEnabled = false;
+    this.mpClient = null;
+    this.mpLocalPlayerId = null;
+    this.mpLocalDowned = false;
+    this.mpLocalReviveProgress = 0;
+    this.mpReviveTargetId = null;
+    this.mpRemotePlayers.clear();
+    this.mpRemoteShots = [];
+    this.mpEnemyTargets.clear();
+    this.mpAsteroidPts.clear();
+    this.mpTeamScore = 0;
+  }
+
+  public startMultiplayerRun(
+    profile: PilotProfile,
+    localPlayerId: string,
+    client: MultiplayerClient,
+    room: MpRoomSnapshot
+  ): void {
+    soundEngine.unlock();
+    this.mpEnabled = true;
+    this.mpClient = client;
+    this.mpLocalPlayerId = localPlayerId;
+    this.mpLocalDowned = false;
+    this.mpLocalReviveProgress = 0;
+    this.mpStateSendAccum = 0;
+    this.mpReviveSendAccum = 0;
+    this.mpReviveTargetId = null;
+    this.mpRemotePlayers.clear();
+    this.mpRemoteShots = [];
+    this.mpEnemyTargets.clear();
+    this.mpAsteroidPts.clear();
+
+    this.highScore = profile.highScore;
+    this.autoFire = profile.autoFire;
+    this.score = 0;
+    this.totalScoreEarned = 0;
+    this.scoreSpentInShop = 0;
+    this.mpTeamScore = room.teamScore;
+    this.combo = 1;
+    this.maxCombo = 1;
+    this.comboTimer = 0;
+    this.wave = room.wave;
+    this.waveKills = room.waveKills;
+    this.waveTarget = room.waveTarget;
+    this.enemiesDestroyed = 0;
+    this.bossesDefeated = 0;
+    this.bossSpawnedThisWave = false;
+    this.hitStopTimer = 0;
+    this.shake = 5;
+    this.damageFlash = 0;
+    this.novaFlash = 0;
+    this.isChargingInArena = false;
+
+    this.bullets = [];
+    this.enemyBullets = [];
+    this.enemies = [];
+    this.beamHazards = [];
+    this.specialHazards = [];
+    this.playerBeams = [];
+    this.stations = [];
+    this.powerups = [];
+    this.orbs = [];
+    this.particles = [];
+    this.rings = [];
+    this.floatingTexts = [];
+    this.bossTelegraphText = room.bossTelegraph;
+
+    const mySnap = room.players.find((pl) => pl.id === localPlayerId);
+    this.player = this.createPlayer(profile.selectedShip, profile.upgrades);
+    if (mySnap) {
+      this.player.x = mySnap.x;
+    }
+    this.player.y = ARENA_H + 85;
+    this.player.invulnTimer = 95;
+    this.launchIntroTimer = 64;
+    this.screen = 'PLAYING';
+    this.syncMpEntities(room.players, room.enemies, room.stations);
+    soundEngine.launchBoost();
+    this.addRing(this.player.x, ARENA_H - 120, 140, '#38bdf8', 3);
+    this.emitHud();
+  }
+
+  public applyMpState(room: MpRoomSnapshot): void {
+    if (!this.mpEnabled) return;
+    this.wave = room.wave;
+    this.waveKills = room.waveKills;
+    this.waveTarget = room.waveTarget;
+    this.mpTeamScore = room.teamScore;
+    this.bossTelegraphText = room.bossTelegraph;
+    this.syncMpEntities(room.players, room.enemies, room.stations);
+
+    if (room.phase === 'WAVE_SHOP') {
+      this.beamHazards = [];
+      this.specialHazards = [];
+      this.enemyBullets = [];
+      this.sweepRemainingOrbs();
+      this.screen = 'WAVE_SHOP';
+    } else if (room.phase === 'GAME_OVER') {
+      this.beamHazards = [];
+      this.specialHazards = [];
+      this.screen = 'GAME_OVER';
+    } else if (room.phase === 'PLAYING') {
+      this.screen = 'PLAYING';
+    }
+    this.emitHud();
+  }
+
+  public applyMpTick(payload: MpTickPayload): void {
+    if (!this.mpEnabled) return;
+    this.wave = payload.wave;
+    this.waveKills = payload.waveKills;
+    this.waveTarget = payload.waveTarget;
+    this.mpTeamScore = payload.teamScore;
+    this.bossTelegraphText = payload.bossTelegraph;
+    this.syncMpEntities(payload.players, payload.enemies, payload.stations);
+  }
+
+  public launchMpWave(room: MpRoomSnapshot): void {
+    if (!this.mpEnabled) return;
+    this.wave = room.wave;
+    this.waveKills = room.waveKills;
+    this.waveTarget = room.waveTarget;
+    this.bossSpawnedThisWave = false;
+    this.enemyBullets = [];
+    this.beamHazards = [];
+    this.specialHazards = [];
+    this.playerBeams = [];
+    this.stations = [];
+    this.mpEnemyTargets.clear();
+    this.mpAsteroidPts.clear();
+    this.enemies = [];
+    this.bossTelegraphText = null;
+    this.isChargingInArena = false;
+
+    const mySnap = room.players.find((pl) => pl.id === this.mpLocalPlayerId);
+    if (this.mpLocalDowned && mySnap && mySnap.alive) {
+      this.mpLocalDowned = false;
+      this.mpLocalReviveProgress = 0;
+      this.player.hp = mySnap.hp;
+      this.player.shield = mySnap.shield;
+      this.player.invulnTimer = 90;
+    }
+    if (this.player.shipId === 'valkyrie' && this.player.shield < this.player.maxShield) {
+      this.player.shield += 1;
+    }
+    this.screen = 'PLAYING';
+    this.syncMpEntities(room.players, room.enemies, room.stations);
+    this.emitHud();
+  }
+
+  private createAsteroidPolygon(id: number, r: number): Array<{ x: number; y: number }> {
+    const existing = this.mpAsteroidPts.get(id);
+    if (existing) return existing;
+    const verts = 10;
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < verts; i++) {
+      const ang = (i / verts) * Math.PI * 2;
+      const seed = Math.sin(id * 12.9898 + i * 78.233) * 43758.5453;
+      const frac = seed - Math.floor(seed);
+      const rad = r * (0.74 + frac * 0.36);
+      pts.push({ x: Math.cos(ang) * rad, y: Math.sin(ang) * rad });
+    }
+    this.mpAsteroidPts.set(id, pts);
+    return pts;
+  }
+
+  private syncMpEntities(
+    players: MpPlayerSnapshot[],
+    enemies: MpRoomSnapshot['enemies'],
+    stations: MpStationSnapshot[]
+  ): void {
+    const aliveRemoteIds = new Set<string>();
+    for (const pl of players) {
+      if (pl.id === this.mpLocalPlayerId) {
+        this.mpLocalReviveProgress = pl.reviveProgress;
+        continue;
+      }
+      aliveRemoteIds.add(pl.id);
+      const cur = this.mpRemotePlayers.get(pl.id);
+      if (cur) {
+        cur.name = pl.name;
+        cur.color = pl.color;
+        cur.shipId = pl.shipId;
+        cur.targetX = pl.x;
+        cur.targetY = pl.y;
+        cur.targetTilt = pl.tilt;
+        cur.dashing = pl.dashing;
+        cur.hp = pl.hp;
+        cur.maxHp = pl.maxHp;
+        cur.shield = pl.shield;
+        cur.maxShield = pl.maxShield;
+        cur.alive = pl.alive;
+        cur.reviveProgress = pl.reviveProgress;
+      } else {
+        this.mpRemotePlayers.set(pl.id, {
+          id: pl.id,
+          name: pl.name,
+          color: pl.color,
+          shipId: pl.shipId,
+          x: pl.x,
+          y: pl.y,
+          targetX: pl.x,
+          targetY: pl.y,
+          tilt: pl.tilt,
+          targetTilt: pl.tilt,
+          dashing: pl.dashing,
+          hp: pl.hp,
+          maxHp: pl.maxHp,
+          shield: pl.shield,
+          maxShield: pl.maxShield,
+          alive: pl.alive,
+          reviveProgress: pl.reviveProgress,
+        });
+      }
+    }
+    for (const id of this.mpRemotePlayers.keys()) {
+      if (!aliveRemoteIds.has(id)) {
+        this.mpRemotePlayers.delete(id);
+      }
+    }
+
+    // Sync mirrored enemies (keep local smoothed position)
+    const activeEnemyIds = new Set<number>();
+    const existingById = new Map<number, Enemy>();
+    for (const e of this.enemies) existingById.set(e.id, e);
+
+    const nextEnemies: Enemy[] = [];
+    for (const snap of enemies) {
+      activeEnemyIds.add(snap.id);
+      this.mpEnemyTargets.set(snap.id, {
+        x: snap.x,
+        y: snap.y,
+        rot: snap.rot,
+        aimAngle: snap.aimAngle,
+        hp: snap.hp,
+        maxHp: snap.maxHp,
+        chargeTimer: snap.chargeTimer,
+        specialTelegraph: snap.specialTelegraph,
+        freezeTimer: snap.freezeTimer,
+        flash: snap.flash,
+      });
+      const existing = existingById.get(snap.id);
+      if (existing) {
+        existing.hp = snap.hp;
+        existing.maxHp = snap.maxHp;
+        existing.chargeTimer = snap.chargeTimer;
+        existing.specialTelegraph = snap.specialTelegraph;
+        existing.freezeTimer = snap.freezeTimer;
+        existing.flash = Math.max(existing.flash, snap.flash);
+        existing.aimAngle = snap.aimAngle;
+        existing.hullColor = snap.hullColor;
+        existing.accentColor = snap.accentColor;
+        nextEnemies.push(existing);
+      } else {
+        if (snap.kind === 'boss') {
+          soundEngine.bossWarning();
+        }
+        nextEnemies.push({
+          id: snap.id,
+          kind: snap.kind,
+          x: snap.x,
+          y: snap.y,
+          baseX: snap.x,
+          targetY: 0,
+          vx: snap.vx,
+          vy: snap.vy,
+          r: snap.r,
+          hp: snap.hp,
+          maxHp: snap.maxHp,
+          rot: snap.rot,
+          rotSpeed: 0,
+          phase: 0,
+          fireTimer: 999,
+          chargeTimer: snap.chargeTimer,
+          aimAngle: snap.aimAngle,
+          patternIdx: 0,
+          specialTimer: 999,
+          specialTelegraph: snap.specialTelegraph,
+          freezeTimer: snap.freezeTimer,
+          points: snap.points,
+          flash: snap.flash,
+          pts: snap.kind === 'asteroid' ? this.createAsteroidPolygon(snap.id, snap.r) : undefined,
+          bossName: snap.bossName,
+          bossId: snap.bossId,
+          hullColor: snap.hullColor,
+          accentColor: snap.accentColor,
+        });
+      }
+    }
+    this.enemies = nextEnemies;
+    for (const id of this.mpEnemyTargets.keys()) {
+      if (!activeEnemyIds.has(id)) {
+        this.mpEnemyTargets.delete(id);
+        this.mpAsteroidPts.delete(id);
+      }
+    }
+
+    // Sync mirrored stations
+    const existingStations = new Map<number, ChargingStation>();
+    for (const st of this.stations) existingStations.set(st.id, st);
+    const nextStations: ChargingStation[] = [];
+    for (const snap of stations) {
+      const existing = existingStations.get(snap.id);
+      if (existing) {
+        existing.x = snap.x;
+        existing.y = snap.y;
+        existing.stayTimer = snap.stayTimer;
+        existing.dockedPlayerIds = snap.dockedPlayerIds;
+        nextStations.push(existing);
+      } else {
+        this.addFloatingText(snap.x, 58, 'ORBITAL RECHARGE STATION INBOUND', '#22d3ee', 16);
+        nextStations.push({
+          id: snap.id,
+          x: snap.x,
+          y: snap.y,
+          targetY: snap.targetY,
+          r: snap.r,
+          rot: 0,
+          stayTimer: snap.stayTimer,
+          pulse: 0,
+          docked: false,
+          dockedPlayerIds: snap.dockedPlayerIds,
+          shieldProgress: 0,
+          hullProgress: 0,
+          soundTickAccum: 0,
+        });
+      }
+    }
+    this.stations = nextStations;
+  }
+
+  public spawnMpEnemyBullets(bullets: MpEnemyBulletSpawn[]): void {
+    if (!this.mpEnabled) return;
+    for (const b of bullets) {
+      this.enemyBullets.push({
+        x: b.x,
+        y: b.y,
+        vx: b.vx,
+        vy: b.vy,
+        r: b.r,
+        color: b.color,
+        isRail: b.isRail,
+      });
+    }
+  }
+
+  public spawnMpBossBeams(beams: MpBeamSpawn[]): void {
+    if (!this.mpEnabled) return;
+    if (beams.some((b) => b.active > 0)) {
+      soundEngine.laserBeam();
+    } else if (beams.some((b) => b.telegraph > 0)) {
+      soundEngine.specialTelegraph();
+    }
+    for (const b of beams) {
+      this.beamHazards.push({
+        x: b.x,
+        y: b.y,
+        angle: b.angle,
+        width: b.width,
+        length: b.length,
+        telegraph: b.telegraph,
+        active: b.active,
+        color: b.color,
+        hitCooldown: 0,
+      });
+    }
+  }
+
+  public spawnMpSpecialHazards(hazards: MpSpecialHazardSpawn[]): void {
+    if (!this.mpEnabled) return;
+    if (hazards.some((h) => h.kind === 'cryo_bomb')) soundEngine.cryoBurst();
+    else soundEngine.mineDeploy();
+    for (const h of hazards) {
+      this.specialHazards.push({
+        kind: h.kind,
+        x: h.x,
+        y: h.y,
+        vx: h.vx,
+        vy: h.vy,
+        r: h.r,
+        timer: h.timer,
+        pulse: Math.random() * Math.PI,
+        color: h.color,
+      });
+    }
+  }
+
+  public handleMpEnemyDestroyed(
+    evt: Extract<ServerToClientMessage, { type: 'room:enemy_destroyed' }>
+  ): void {
+    if (!this.mpEnabled) return;
+    const idx = this.enemies.findIndex((e) => e.id === evt.id);
+    if (idx !== -1) this.enemies.splice(idx, 1);
+    this.mpEnemyTargets.delete(evt.id);
+    this.mpAsteroidPts.delete(evt.id);
+
+    const isBoss = evt.kind === 'boss';
+    soundEngine.explosion(isBoss ? 'boss' : evt.kind === 'cruiser' ? 'medium' : 'small');
+    this.shake = Math.max(this.shake, isBoss ? 24 : evt.kind === 'cruiser' ? 10 : 4);
+    if (isBoss) this.hitStopTimer = 4;
+
+    this.addExplosion(
+      evt.x,
+      evt.y,
+      evt.color,
+      isBoss ? '#f59e0b' : '#fef3c7',
+      isBoss ? 80 : evt.kind === 'cruiser' ? 32 : 16,
+      isBoss ? 2.6 : 1.05
+    );
+
+    const isLocalKill = evt.byPlayerId === this.mpLocalPlayerId;
+    if (isLocalKill) {
+      const gained = Math.round(evt.points * this.combo);
+      this.addScore(gained);
+      this.combo = Math.min(10, this.combo + 1);
+      this.maxCombo = Math.max(this.maxCombo, this.combo);
+      this.comboTimer = 155;
+      this.enemiesDestroyed += 1;
+      const novaGain = (isBoss ? 45 : evt.kind === 'cruiser' ? 16 : 7) * this.player.novaMult;
+      this.player.novaCharge = Math.min(100, this.player.novaCharge + novaGain);
+      this.addFloatingText(
+        evt.x,
+        evt.y - 12,
+        `+${gained}${this.combo >= 3 ? ` x${this.combo}` : ''}`,
+        isBoss ? '#fbbf24' : '#f8fafc',
+        isBoss ? 24 : 14
+      );
+      this.dropLoot(evt.x, evt.y, isBoss ? 280 : evt.kind === 'cruiser' ? 85 : 30, isBoss || evt.kind === 'cruiser');
+    } else {
+      // Teammate kill: grant modest assist credit + nova charge
+      const assist = Math.round(evt.points * 0.35);
+      this.addScore(assist);
+      this.player.novaCharge = Math.min(100, this.player.novaCharge + (isBoss ? 28 : 3) * this.player.novaMult);
+      this.addFloatingText(evt.x, evt.y - 12, `+${assist} ASSIST`, '#94a3b8', isBoss ? 20 : 12);
+      if (isBoss) {
+        this.dropLoot(evt.x, evt.y, 180, true);
+      }
+    }
+
+    if (isBoss) {
+      this.bossesDefeated += 1;
+      this.beamHazards = [];
+      this.specialHazards = [];
+      this.enemyBullets = [];
+      this.bossTelegraphText = null;
+      this.sweepRemainingOrbs();
+      soundEngine.waveClear();
+    }
+    this.emitHud();
+  }
+
+  public handleMpSpecialFx(evt: Extract<ServerToClientMessage, { type: 'room:special_fx' }>): void {
+    if (!this.mpEnabled) return;
+    if (evt.playerId === this.mpLocalPlayerId) return;
+    this.addRing(evt.x, evt.y, 440, evt.color, 4);
+    this.addFloatingText(evt.x, evt.y - 34, `${evt.name.toUpperCase()}!`, evt.color, 18);
+    soundEngine.novaPulse();
+    if (evt.specialId === 'orbital_beam') {
+      this.playerBeams.push({
+        x: evt.x,
+        y: evt.y - 20,
+        width: 58,
+        life: 36,
+        maxLife: 36,
+        tickAccum: 999, // visual only for ally beam
+        color: evt.color,
+      });
+    }
+  }
+
+  public handleMpRevived(evt: Extract<ServerToClientMessage, { type: 'room:revived' }>): void {
+    if (!this.mpEnabled) return;
+    soundEngine.chargeComplete();
+    this.addRing(evt.x, evt.y, 92, '#10b981', 3.5);
+    this.addFloatingText(evt.x, evt.y - 30, 'SQUADRON REVIVED!', '#10b981', 18);
+    if (evt.targetId === this.mpLocalPlayerId) {
+      this.mpLocalDowned = false;
+      this.mpLocalReviveProgress = 0;
+      this.player.hp = Math.max(2, Math.ceil(this.player.maxHp * 0.45));
+      this.player.shield = Math.min(this.player.maxShield, 1);
+      this.player.invulnTimer = 110;
+      this.sendMpPlayerStateNow();
+    }
+    this.emitHud();
+  }
+
+  public addRemoteShots(playerId: string, shots: MpPlayerShot[]): void {
+    if (!this.mpEnabled || playerId === this.mpLocalPlayerId) return;
+    for (const s of shots) {
+      this.mpRemoteShots.push({
+        ...s,
+        life: 90,
+      });
+    }
+  }
+
+  public showMpBanner(title: string, subtitle: string, color: string): void {
+    this.showBanner(title, subtitle, color);
+  }
+
+  private sendMpPlayerStateNow(): void {
+    if (!this.mpEnabled || !this.mpClient) return;
+    const p = this.player;
+    this.mpClient.sendPlayerState({
+      x: p.x,
+      y: p.y,
+      tilt: p.tilt,
+      dashing: p.dashTimer > 0,
+      hp: this.mpLocalDowned ? 0 : p.hp,
+      maxHp: p.maxHp,
+      shield: this.mpLocalDowned ? 0 : p.shield,
+      maxShield: p.maxShield,
+      alive: !this.mpLocalDowned && p.hp > 0,
+      score: Math.floor(this.score),
+    });
+  }
+
   /**
    * Called from the Between-Wave Shop when the player spends accumulated run score
    * to purchase a permanent upgrade (persisted in localStorage by App.tsx).
@@ -579,7 +1177,7 @@ export class GalaxyEngine {
   }
 
   public triggerDash(): void {
-    if (this.screen !== 'PLAYING') return;
+    if (this.screen !== 'PLAYING' || this.mpLocalDowned) return;
     const p = this.player;
     if (p.dashCooldown > 0) return;
 
@@ -608,7 +1206,7 @@ export class GalaxyEngine {
   }
 
   public triggerNova(): void {
-    if (this.screen !== 'PLAYING') return;
+    if (this.screen !== 'PLAYING' || this.mpLocalDowned) return;
     const p = this.player;
     if (p.novaCharge < 100) return;
 
@@ -695,22 +1293,36 @@ export class GalaxyEngine {
       this.addRing(p.x, p.y, 680, '#a855f7', 5);
     }
 
-    const regularDmg =
-      specialId === 'cryo_stasis'
-        ? 14
-        : specialId === 'singularity_overdrive'
-          ? 28
-          : 18;
-    const bossPct = specialId === 'singularity_overdrive' ? 0.24 : 0.16;
+    if (this.mpEnabled && this.mpClient) {
+      this.mpClient.sendPlayerSpecial(
+        specialId,
+        mission.playerSpecialName,
+        specialId === 'cryo_stasis' ? '#67e8f9' : specialId === 'singularity_overdrive' ? '#a855f7' : '#38bdf8',
+        p.x,
+        p.y
+      );
+      for (const e of this.enemies) {
+        e.flash = 8;
+        this.spawnSparks(e.x, e.y, specialId === 'cryo_stasis' ? '#67e8f9' : '#38bdf8', 8);
+      }
+    } else {
+      const regularDmg =
+        specialId === 'cryo_stasis'
+          ? 14
+          : specialId === 'singularity_overdrive'
+            ? 28
+            : 18;
+      const bossPct = specialId === 'singularity_overdrive' ? 0.24 : 0.16;
 
-    for (let i = this.enemies.length - 1; i >= 0; i--) {
-      const e = this.enemies[i];
-      const dmg = e.kind === 'boss' ? Math.max(18, e.maxHp * bossPct) : regularDmg;
-      e.hp -= dmg;
-      e.flash = 8;
-      this.spawnSparks(e.x, e.y, specialId === 'cryo_stasis' ? '#67e8f9' : '#38bdf8', 10);
-      if (e.hp <= 0) {
-        this.handleEnemyDestroyed(i);
+      for (let i = this.enemies.length - 1; i >= 0; i--) {
+        const e = this.enemies[i];
+        const dmg = e.kind === 'boss' ? Math.max(18, e.maxHp * bossPct) : regularDmg;
+        e.hp -= dmg;
+        e.flash = 8;
+        this.spawnSparks(e.x, e.y, specialId === 'cryo_stasis' ? '#67e8f9' : '#38bdf8', 10);
+        if (e.hp <= 0) {
+          this.handleEnemyDestroyed(i);
+        }
       }
     }
 
@@ -1317,7 +1929,7 @@ export class GalaxyEngine {
 
   private damagePlayer(): void {
     const p = this.player;
-    if (p.invulnTimer > 0 || p.dashTimer > 0) return;
+    if (p.invulnTimer > 0 || p.dashTimer > 0 || this.mpLocalDowned) return;
 
     this.shake = Math.max(this.shake, 14);
     this.damageFlash = 0.36;
@@ -1338,6 +1950,15 @@ export class GalaxyEngine {
       if (p.hp <= 0) {
         soundEngine.explosion('boss');
         this.addExplosion(p.x, p.y, '#f59e0b', '#ef4444', 65, 2.3);
+        if (this.mpEnabled) {
+          this.mpLocalDowned = true;
+          this.mpLocalReviveProgress = 0;
+          this.isChargingInArena = false;
+          this.addFloatingText(p.x, p.y - 40, 'SOS BEACON ACTIVE', '#f59e0b', 18);
+          this.sendMpPlayerStateNow();
+          this.emitHud();
+          return;
+        }
         this.screen = 'GAME_OVER';
         const totalEarned = Math.floor(this.totalScoreEarned);
         const isNewBest = totalEarned > this.highScore;
@@ -1634,6 +2255,19 @@ export class GalaxyEngine {
         }
       }
     }
+    if (this.mpEnabled && this.mpClient) {
+      const recent = this.bullets.slice(-10).map((b) => ({
+        x: b.x,
+        y: b.y,
+        vx: b.vx,
+        vy: b.vy,
+        color: b.color,
+        length: b.length,
+        width: b.width,
+        isMissile: b.isMissile,
+      }));
+      this.mpClient.sendPlayerFire(recent);
+    }
   }
 
   // --- MAIN UPDATE ---
@@ -1716,40 +2350,67 @@ export class GalaxyEngine {
     if (p.dashCooldown > 0) p.dashCooldown = Math.max(0, p.dashCooldown - dt);
     if (p.dashTimer > 0) p.dashTimer = Math.max(0, p.dashTimer - dt);
 
-    let mx = 0;
-    let my = 0;
-    if (this.keys['ArrowLeft'] || this.keys['KeyA']) mx -= 1;
-    if (this.keys['ArrowRight'] || this.keys['KeyD']) mx += 1;
-    if (this.keys['ArrowUp'] || this.keys['KeyW']) my -= 1;
-    if (this.keys['ArrowDown'] || this.keys['KeyS']) my += 1;
+    if (!this.mpLocalDowned) {
+      let mx = 0;
+      let my = 0;
+      if (this.keys['ArrowLeft'] || this.keys['KeyA']) mx -= 1;
+      if (this.keys['ArrowRight'] || this.keys['KeyD']) mx += 1;
+      if (this.keys['ArrowUp'] || this.keys['KeyW']) my -= 1;
+      if (this.keys['ArrowDown'] || this.keys['KeyS']) my += 1;
 
-    if (mx !== 0 && my !== 0) {
-      mx *= 0.7071;
-      my *= 0.7071;
-    }
+      if (mx !== 0 && my !== 0) {
+        mx *= 0.7071;
+        my *= 0.7071;
+      }
 
-    if (this.launchIntroTimer > 18) {
-      // Hold manual movement briefly during the peak of hyperspace entry
-      p.x = Math.max(p.radius + 10, Math.min(ARENA_W - p.radius - 10, p.x));
-    } else if (p.dashTimer > 0) {
-      p.afterimages.push({ x: p.x, y: p.y, tilt: p.tilt, life: 12, maxLife: 12 });
-    } else if (this.pointerActive && this.pointerTarget) {
-      const dx = this.pointerTarget.x - p.x;
-      const dy = this.pointerTarget.y - p.y;
-      p.vx = dx * 0.24;
-      p.vy = dy * 0.24;
-      mx = Math.max(-1, Math.min(1, dx / 25));
-    } else {
-      p.vx = p.vx * 0.7 + mx * p.baseSpeed * 0.3;
-      p.vy = p.vy * 0.7 + my * p.baseSpeed * 0.3;
-    }
+      if (this.launchIntroTimer > 18) {
+        // Hold manual movement briefly during the peak of hyperspace entry
+        p.x = Math.max(p.radius + 10, Math.min(ARENA_W - p.radius - 10, p.x));
+      } else if (p.dashTimer > 0) {
+        p.afterimages.push({ x: p.x, y: p.y, tilt: p.tilt, life: 12, maxLife: 12 });
+      } else if (this.pointerActive && this.pointerTarget) {
+        const dx = this.pointerTarget.x - p.x;
+        const dy = this.pointerTarget.y - p.y;
+        p.vx = dx * 0.24;
+        p.vy = dy * 0.24;
+        mx = Math.max(-1, Math.min(1, dx / 25));
+      } else {
+        p.vx = p.vx * 0.7 + mx * p.baseSpeed * 0.3;
+        p.vy = p.vy * 0.7 + my * p.baseSpeed * 0.3;
+      }
 
-    if (this.launchIntroTimer <= 18) {
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.tilt = p.tilt * 0.8 + mx * 0.4 * 0.2;
-      p.x = Math.max(p.radius + 10, Math.min(ARENA_W - p.radius - 10, p.x));
-      p.y = Math.max(p.radius + 16, Math.min(ARENA_H - p.radius - 16, p.y));
+      if (this.launchIntroTimer <= 18) {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.tilt = p.tilt * 0.8 + mx * 0.4 * 0.2;
+        p.x = Math.max(p.radius + 10, Math.min(ARENA_W - p.radius - 10, p.x));
+        p.y = Math.max(p.radius + 16, Math.min(ARENA_H - p.radius - 16, p.y));
+      }
+
+      if (Math.random() < 0.85) {
+        this.particles.push({
+          x: p.x + (Math.random() - 0.5) * 8,
+          y: p.y + 19,
+          vx: (Math.random() - 0.5) * 0.7,
+          vy: Math.random() * 2.6 + 2.2,
+          size: Math.random() * 2.8 + 1.4,
+          life: 10,
+          maxLife: 10,
+          color: p.dashTimer > 0 ? '#38bdf8' : '#f59e0b',
+          drag: 0.95,
+        });
+      }
+
+      // Gentle passive solar energy trickle
+      p.energy = Math.min(100, p.energy + 0.045 * dt);
+
+      if (p.shootTimer > 0) p.shootTimer -= dt;
+      const activeDelay = p.rapidTimer > 0 ? p.fireDelay * 0.55 : p.fireDelay;
+      const wantsFire = this.autoFire || this.keys['Space'] || this.mouseDown;
+      if (wantsFire && p.shootTimer <= 0) {
+        p.shootTimer = activeDelay;
+        this.firePlayerWeapons();
+      }
     }
 
     for (let i = p.afterimages.length - 1; i >= 0; i--) {
@@ -1757,29 +2418,51 @@ export class GalaxyEngine {
       if (p.afterimages[i].life <= 0) p.afterimages.splice(i, 1);
     }
 
-    if (Math.random() < 0.85) {
-      this.particles.push({
-        x: p.x + (Math.random() - 0.5) * 8,
-        y: p.y + 19,
-        vx: (Math.random() - 0.5) * 0.7,
-        vy: Math.random() * 2.6 + 2.2,
-        size: Math.random() * 2.8 + 1.4,
-        life: 10,
-        maxLife: 10,
-        color: p.dashTimer > 0 ? '#38bdf8' : '#f59e0b',
-        drag: 0.95,
-      });
-    }
+    // Multiplayer teammate interpolation, remote shots & revive tether
+    if (this.mpEnabled) {
+      for (const rp of this.mpRemotePlayers.values()) {
+        const lerp = Math.min(1, 0.34 * dt);
+        rp.x += (rp.targetX - rp.x) * lerp;
+        rp.y += (rp.targetY - rp.y) * lerp;
+        rp.tilt += (rp.targetTilt - rp.tilt) * lerp;
+      }
 
-    // Gentle passive solar energy trickle
-    p.energy = Math.min(100, p.energy + 0.045 * dt);
+      for (let i = this.mpRemoteShots.length - 1; i >= 0; i--) {
+        const rs = this.mpRemoteShots[i];
+        rs.x += rs.vx * dt;
+        rs.y += rs.vy * dt;
+        rs.life -= dt;
+        if (rs.life <= 0 || rs.y < -40 || rs.y > ARENA_H + 40 || rs.x < -40 || rs.x > ARENA_W + 40) {
+          this.mpRemoteShots.splice(i, 1);
+        }
+      }
 
-    if (p.shootTimer > 0) p.shootTimer -= dt;
-    const activeDelay = p.rapidTimer > 0 ? p.fireDelay * 0.55 : p.fireDelay;
-    const wantsFire = this.autoFire || this.keys['Space'] || this.mouseDown;
-    if (wantsFire && p.shootTimer <= 0) {
-      p.shootTimer = activeDelay;
-      this.firePlayerWeapons();
+      // Send local player state at ~20Hz
+      this.mpStateSendAccum += dt;
+      if (this.mpStateSendAccum >= 3) {
+        this.mpStateSendAccum = 0;
+        this.sendMpPlayerStateNow();
+      }
+
+      // Squadron Revive pulse when flying close to a downed teammate
+      let reviveTarget: RemotePlayerState | null = null;
+      if (!this.mpLocalDowned) {
+        for (const rp of this.mpRemotePlayers.values()) {
+          if (!rp.alive && Math.hypot(rp.x - p.x, rp.y - p.y) <= 86) {
+            reviveTarget = rp;
+            break;
+          }
+        }
+      }
+      this.mpReviveTargetId = reviveTarget ? reviveTarget.id : null;
+      if (reviveTarget && this.mpClient) {
+        this.mpReviveSendAccum += dt;
+        if (this.mpReviveSendAccum >= 4) {
+          this.mpReviveSendAccum = 0;
+          this.mpClient.sendRevivePulse(reviveTarget.id, 0.055);
+          this.spawnSparks(reviveTarget.x, reviveTarget.y, '#22d3ee', 2);
+        }
+      }
     }
 
     // Update Player Bullets & Missiles
@@ -1842,26 +2525,28 @@ export class GalaxyEngine {
         this.enemyBullets.splice(i, 1);
         continue;
       }
-      if (Math.hypot(eb.x - p.x, eb.y - p.y) < eb.r + p.radius - 4) {
+      if (!this.mpLocalDowned && Math.hypot(eb.x - p.x, eb.y - p.y) < eb.r + p.radius - 4) {
         this.enemyBullets.splice(i, 1);
         this.damagePlayer();
         if (this.screen !== 'PLAYING') return;
       }
     }
 
-    // Wave / Boss Logic -> Every level finishes with its unique Commander Boss!
-    const hasBoss = this.enemies.some((e) => e.kind === 'boss');
-    if (!hasBoss) {
-      if (this.waveKills >= this.waveTarget) {
-        if (!this.bossSpawnedThisWave) {
-          this.bossSpawnedThisWave = true;
-          this.spawnBoss();
-        }
-      } else {
-        this.spawnTimer -= dt;
-        if (this.spawnTimer <= 0) {
-          this.spawnEnemy();
-          this.spawnTimer = Math.max(15, 45 - this.wave * 3.1);
+    // Wave / Boss Logic -> Solo spawns locally; Co-Op is driven authoritatively by server
+    if (!this.mpEnabled) {
+      const hasBoss = this.enemies.some((e) => e.kind === 'boss');
+      if (!hasBoss) {
+        if (this.waveKills >= this.waveTarget) {
+          if (!this.bossSpawnedThisWave) {
+            this.bossSpawnedThisWave = true;
+            this.spawnBoss();
+          }
+        } else {
+          this.spawnTimer -= dt;
+          if (this.spawnTimer <= 0) {
+            this.spawnEnemy();
+            this.spawnTimer = Math.max(15, 45 - this.wave * 3.1);
+          }
         }
       }
     }
@@ -1869,27 +2554,37 @@ export class GalaxyEngine {
     // Update Player Orbital Beams (Lv 4 Special)
     for (let i = this.playerBeams.length - 1; i >= 0; i--) {
       const pb = this.playerBeams[i];
-      pb.x = p.x;
-      pb.y = p.y - 16;
-      pb.life -= dt;
-      pb.tickAccum += dt;
-      for (let bIdx = this.enemyBullets.length - 1; bIdx >= 0; bIdx--) {
-        const eb = this.enemyBullets[bIdx];
-        if (Math.abs(eb.x - pb.x) < pb.width * 0.6 && eb.y < pb.y) {
-          this.enemyBullets.splice(bIdx, 1);
-        }
+      const isAllyVisualBeam = pb.tickAccum >= 500;
+      if (!isAllyVisualBeam) {
+        pb.x = p.x;
+        pb.y = p.y - 16;
       }
-      if (pb.tickAccum >= 4) {
-        pb.tickAccum = 0;
-        for (let eIdx = this.enemies.length - 1; eIdx >= 0; eIdx--) {
-          const e = this.enemies[eIdx];
-          if (e.y < pb.y && Math.abs(e.x - pb.x) < pb.width * 0.55 + e.r) {
-            e.hp -= p.baseDamage * 2.1;
-            e.flash = 4;
-            this.spawnSparks(e.x, e.y, pb.color, 4);
-            if (e.hp <= 0) {
-              this.handleEnemyDestroyed(eIdx);
-              if (this.screen !== 'PLAYING') return;
+      pb.life -= dt;
+      if (!isAllyVisualBeam) {
+        pb.tickAccum += dt;
+        for (let bIdx = this.enemyBullets.length - 1; bIdx >= 0; bIdx--) {
+          const eb = this.enemyBullets[bIdx];
+          if (Math.abs(eb.x - pb.x) < pb.width * 0.6 && eb.y < pb.y) {
+            this.enemyBullets.splice(bIdx, 1);
+          }
+        }
+        if (pb.tickAccum >= 4) {
+          pb.tickAccum = 0;
+          for (let eIdx = this.enemies.length - 1; eIdx >= 0; eIdx--) {
+            const e = this.enemies[eIdx];
+            if (e.y < pb.y && Math.abs(e.x - pb.x) < pb.width * 0.55 + e.r) {
+              const dmg = p.baseDamage * 2.1;
+              e.flash = 4;
+              this.spawnSparks(e.x, e.y, pb.color, 4);
+              if (this.mpEnabled && this.mpClient) {
+                this.mpClient.sendEnemyHit(e.id, dmg);
+              } else {
+                e.hp -= dmg;
+                if (e.hp <= 0) {
+                  this.handleEnemyDestroyed(eIdx);
+                  if (this.screen !== 'PLAYING') return;
+                }
+              }
             }
           }
         }
@@ -2004,6 +2699,43 @@ export class GalaxyEngine {
           color: Math.random() > 0.35 ? '#64748b' : '#f97316',
           drag: 0.96,
         });
+      }
+
+      if (this.mpEnabled) {
+        const target = this.mpEnemyTargets.get(e.id);
+        if (target) {
+          const lerp = Math.min(1, 0.36 * dt);
+          e.x += (target.x - e.x) * lerp;
+          e.y += (target.y - e.y) * lerp;
+          e.rot = target.rot;
+        }
+        // Check local collisions against mirrored enemy below
+        if (e.y > ARENA_H + e.r + 45) continue;
+
+        if (!this.mpLocalDowned && Math.hypot(e.x - p.x, e.y - p.y) < e.r + p.radius - 4) {
+          this.damagePlayer();
+          if (this.screen !== 'PLAYING') return;
+          if (e.kind !== 'boss' && this.mpClient) {
+            this.mpClient.sendEnemyHit(e.id, 30);
+          }
+        }
+
+        for (let j = this.bullets.length - 1; j >= 0; j--) {
+          const b = this.bullets[j];
+          if (b.hitIds.has(e.id)) continue;
+          if (Math.hypot(e.x - b.x, e.y - b.y) < e.r + (b.isMissile ? 10 : 7)) {
+            b.hitIds.add(e.id);
+            b.pierceLeft -= 1;
+            if (b.pierceLeft <= 0) {
+              this.bullets.splice(j, 1);
+            }
+            e.flash = 4;
+            soundEngine.hitTick();
+            this.spawnSparks(b.x, b.y, b.isMissile ? '#f59e0b' : '#f8fafc', b.isMissile ? 10 : 4);
+            this.mpClient?.sendEnemyHit(e.id, b.dmg);
+          }
+        }
+        continue;
       }
 
       if (e.freezeTimer > 0) {
@@ -2301,12 +3033,13 @@ export class GalaxyEngine {
     }
 
     // Spawn & Update In-Space Orbital Charging Stations
-    if (this.stations.length === 0) {
+    if (!this.mpEnabled && this.stations.length === 0) {
       this.stationSpawnTimer -= dt;
       if (this.stationSpawnTimer <= 0) {
         this.stationSpawnTimer = 920;
         const sx = Math.random() * (ARENA_W - 220) + 110;
         this.stations.push({
+          id: this.nextEnemyId++,
           x: sx,
           y: -70,
           targetY: ARENA_H * 0.44 + (Math.random() - 0.5) * 90,
@@ -2315,6 +3048,7 @@ export class GalaxyEngine {
           stayTimer: 620,
           pulse: 0,
           docked: false,
+          dockedPlayerIds: [],
           shieldProgress: 0,
           hullProgress: 0,
           soundTickAccum: 0,
@@ -2329,16 +3063,18 @@ export class GalaxyEngine {
       st.rot += 0.015 * dt;
       st.pulse += 0.09 * dt;
 
-      if (st.y < st.targetY && st.stayTimer > 0) {
-        st.y += 1.9 * dt;
-      } else if (st.stayTimer > 0) {
-        st.stayTimer -= dt;
-      } else {
-        st.y += 1.6 * dt;
+      if (!this.mpEnabled) {
+        if (st.y < st.targetY && st.stayTimer > 0) {
+          st.y += 1.9 * dt;
+        } else if (st.stayTimer > 0) {
+          st.stayTimer -= dt;
+        } else {
+          st.y += 1.6 * dt;
+        }
       }
 
       const dist = Math.hypot(p.x - st.x, p.y - st.y);
-      st.docked = dist < st.r + p.radius;
+      st.docked = !this.mpLocalDowned && dist < st.r + p.radius;
 
       if (st.docked) {
         currentlyCharging = true;
@@ -2450,9 +3186,19 @@ export class GalaxyEngine {
   }
 
   // --- RENDERING ---
-  private drawPlayerShip(x: number, y: number, tilt: number, alpha = 1, tintOverride?: string): void {
+  private drawPlayerShip(
+    x: number,
+    y: number,
+    tilt: number,
+    alpha = 1,
+    tintOverride?: string,
+    shipIdOverride?: ShipId,
+    dashingOverride?: boolean
+  ): void {
     const ctx = this.ctx;
-    const spec = SHIP_SPECS[this.player.shipId];
+    const shipId = shipIdOverride ?? this.player.shipId;
+    const isDashing = dashingOverride ?? this.player.dashTimer > 0;
+    const spec = SHIP_SPECS[shipId];
     const hull = tintOverride ?? spec.hullColor;
     const accent = tintOverride ?? spec.accentColor;
     const trim = tintOverride ?? spec.trimColor;
@@ -2462,9 +3208,9 @@ export class GalaxyEngine {
     ctx.translate(x, y);
     ctx.scale(1 - Math.abs(tilt) * 0.3, 1);
 
-    const flameLen = 16 + Math.random() * 11 + (this.player.dashTimer > 0 ? 18 : 0);
-    const flameColor = this.player.dashTimer > 0 ? '#38bdf8' : '#f59e0b';
-    if (this.player.shipId === 'aegis') {
+    const flameLen = 16 + Math.random() * 11 + (isDashing ? 18 : 0);
+    const flameColor = isDashing ? '#38bdf8' : '#f59e0b';
+    if (shipId === 'aegis') {
       for (const ox of [-10, 10]) {
         ctx.beginPath();
         ctx.moveTo(ox - 4, 16);
@@ -2482,7 +3228,7 @@ export class GalaxyEngine {
       ctx.fill();
     }
 
-    if (this.player.shipId === 'phantom') {
+    if (shipId === 'phantom') {
       ctx.beginPath();
       ctx.moveTo(0, -27);
       ctx.lineTo(19, 17);
@@ -2504,7 +3250,7 @@ export class GalaxyEngine {
       ctx.closePath();
       ctx.fillStyle = '#1e293b';
       ctx.fill();
-    } else if (this.player.shipId === 'aegis') {
+    } else if (shipId === 'aegis') {
       ctx.beginPath();
       ctx.moveTo(0, -22);
       ctx.lineTo(12, -10);
@@ -2526,7 +3272,7 @@ export class GalaxyEngine {
       ctx.fillStyle = trim;
       ctx.fillRect(-19, -2, 4, 14);
       ctx.fillRect(15, -2, 4, 14);
-    } else if (this.player.shipId === 'solaris') {
+    } else if (shipId === 'solaris') {
       // Swept golden tri-beam cruiser
       ctx.beginPath();
       ctx.moveTo(0, -26);
@@ -2549,7 +3295,7 @@ export class GalaxyEngine {
       ctx.fillStyle = trim;
       ctx.fillRect(-20, 2, 7, 3);
       ctx.fillRect(13, 2, 7, 3);
-    } else if (this.player.shipId === 'tempest') {
+    } else if (shipId === 'tempest') {
       // Heavy angular missile corvette
       ctx.beginPath();
       ctx.moveTo(0, -23);
@@ -2575,7 +3321,7 @@ export class GalaxyEngine {
       ctx.fillStyle = trim;
       ctx.fillRect(-19, -4, 4, 11);
       ctx.fillRect(15, -4, 4, 11);
-    } else if (this.player.shipId === 'valkyrie') {
+    } else if (shipId === 'valkyrie') {
       // Forward-swept energy support frigate
       ctx.beginPath();
       ctx.moveTo(0, -24);
@@ -2679,7 +3425,7 @@ export class GalaxyEngine {
     }
     ctx.globalAlpha = 1;
 
-    if (this.screen === 'TITLE_MENU' || this.screen === 'HANGAR') {
+    if (this.screen === 'TITLE_MENU' || this.screen === 'HANGAR' || this.screen === 'MP_LOBBY') {
       ctx.restore();
       return;
     }
@@ -2758,6 +3504,22 @@ export class GalaxyEngine {
           ctx.restore();
         }
       }
+      if (this.mpEnabled && this.screen === 'PLAYING') {
+        for (const allyId of st.dockedPlayerIds) {
+          if (allyId === this.mpLocalPlayerId) continue;
+          const ally = this.mpRemotePlayers.get(allyId);
+          if (!ally || !ally.alive) continue;
+          ctx.save();
+          ctx.strokeStyle = '#22d3ee';
+          ctx.globalAlpha = 0.65;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(st.x, st.y);
+          ctx.lineTo(ally.x, ally.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
 
     for (const r of this.rings) {
@@ -2821,6 +3583,23 @@ export class GalaxyEngine {
       ctx.textBaseline = 'middle';
       ctx.fillText(cfg.label, 0, 0.5);
       ctx.restore();
+    }
+
+    // Remote Co-Op Teammate Shots
+    if (this.mpEnabled) {
+      for (const rs of this.mpRemoteShots) {
+        ctx.save();
+        ctx.translate(rs.x, rs.y);
+        const ang = Math.atan2(rs.vy, rs.vx) + Math.PI / 2;
+        ctx.rotate(ang);
+        ctx.fillStyle = rs.color;
+        ctx.globalAlpha = 0.22;
+        ctx.fillRect(-rs.width * 1.3, -rs.length * 0.6, rs.width * 2.6, rs.length * 1.2);
+        ctx.globalAlpha = 0.72;
+        ctx.fillStyle = rs.isMissile ? '#f59e0b' : '#e0f2fe';
+        ctx.fillRect(-rs.width / 2, -rs.length / 2, rs.width, rs.length);
+        ctx.restore();
+      }
     }
 
     // Player Bullets
@@ -3160,44 +3939,151 @@ export class GalaxyEngine {
     }
     ctx.globalAlpha = 1;
 
-    // Player & Drones
+    // Remote Co-Op Teammates & Revive Tether
+    if (this.mpEnabled && this.screen !== 'GAME_OVER') {
+      const p = this.player;
+      for (const rp of this.mpRemotePlayers.values()) {
+        if (rp.alive) {
+          // Subtle color indicator ring beneath teammate ship
+          ctx.save();
+          ctx.strokeStyle = rp.color;
+          ctx.globalAlpha = 0.45;
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.arc(rp.x, rp.y, 26, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+
+          this.drawPlayerShip(rp.x, rp.y, rp.tilt, 0.9, undefined, rp.shipId, rp.dashing);
+
+          if (rp.shield > 0) {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(rp.x, rp.y, 29, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          ctx.save();
+          ctx.font = '700 11px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = rp.color;
+          ctx.fillText(rp.name, rp.x, rp.y + 38);
+          ctx.restore();
+        } else {
+          // Downed teammate SOS Rescue Beacon
+          const pulse = 1 + Math.sin(this.globalTime * 0.14) * 0.12;
+          ctx.save();
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(rp.x, rp.y, 28 * pulse, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.strokeStyle = '#10b981';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.arc(
+            rp.x,
+            rp.y,
+            34,
+            -Math.PI / 2,
+            -Math.PI / 2 + Math.PI * 2 * Math.max(0.02, rp.reviveProgress)
+          );
+          ctx.stroke();
+
+          ctx.font = '700 10px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#fbbf24';
+          ctx.fillText(`SOS · ${rp.name}`, rp.x, rp.y - 42);
+          ctx.fillStyle = '#10b981';
+          ctx.fillText('FLY NEAR TO REVIVE', rp.x, rp.y + 48);
+          ctx.restore();
+
+          if (this.mpReviveTargetId === rp.id && !this.mpLocalDowned) {
+            ctx.save();
+            ctx.strokeStyle = '#22d3ee';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+            ctx.lineTo(rp.x, rp.y);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // Player & Drones (or Local Downed SOS Beacon)
     if (this.screen !== 'GAME_OVER') {
       const p = this.player;
-      for (const ai of p.afterimages) {
-        this.drawPlayerShip(ai.x, ai.y, ai.tilt, (ai.life / ai.maxLife) * 0.4, '#38bdf8');
-      }
-
-      for (let d = 0; d < p.droneCount; d++) {
-        const side = d === 0 ? -1 : 1;
-        const dx = p.x + side * 42;
-        const dy = p.y + 8 + Math.sin(this.globalTime * 0.08 + d * 2) * 5;
+      if (this.mpEnabled && this.mpLocalDowned) {
+        const pulse = 1 + Math.sin(this.globalTime * 0.14) * 0.12;
         ctx.save();
-        ctx.translate(dx, dy);
+        ctx.strokeStyle = '#f43f5e';
+        ctx.lineWidth = 2.4;
         ctx.beginPath();
-        ctx.moveTo(0, -10);
-        ctx.lineTo(8, 7);
-        ctx.lineTo(0, 4);
-        ctx.lineTo(-8, 7);
-        ctx.closePath();
-        ctx.fillStyle = '#0f172a';
+        ctx.arc(p.x, p.y, 30 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+
         ctx.strokeStyle = '#10b981';
-        ctx.lineWidth = 2;
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      const blink = p.invulnTimer > 0 && Math.floor(this.globalTime / 3) % 2 === 0;
-      if (!blink) {
-        this.drawPlayerShip(p.x, p.y, p.tilt);
-      }
-
-      if (p.shield > 0) {
-        ctx.strokeStyle = `rgba(56, 189, 248, ${0.32 + Math.sin(this.globalTime * 0.1) * 0.14})`;
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 4;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 28, 0, Math.PI * 2);
+        ctx.arc(
+          p.x,
+          p.y,
+          38,
+          -Math.PI / 2,
+          -Math.PI / 2 + Math.PI * 2 * Math.max(0.02, this.mpLocalReviveProgress)
+        );
         ctx.stroke();
+
+        ctx.font = '700 12px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#fda4af';
+        ctx.fillText('SHIP DOWN · SOS BEACON', p.x, p.y - 46);
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText('WAIT FOR SQUADRON REVIVE', p.x, p.y + 54);
+        ctx.restore();
+      } else {
+        for (const ai of p.afterimages) {
+          this.drawPlayerShip(ai.x, ai.y, ai.tilt, (ai.life / ai.maxLife) * 0.4, '#38bdf8');
+        }
+
+        for (let d = 0; d < p.droneCount; d++) {
+          const side = d === 0 ? -1 : 1;
+          const dx = p.x + side * 42;
+          const dy = p.y + 8 + Math.sin(this.globalTime * 0.08 + d * 2) * 5;
+          ctx.save();
+          ctx.translate(dx, dy);
+          ctx.beginPath();
+          ctx.moveTo(0, -10);
+          ctx.lineTo(8, 7);
+          ctx.lineTo(0, 4);
+          ctx.lineTo(-8, 7);
+          ctx.closePath();
+          ctx.fillStyle = '#0f172a';
+          ctx.strokeStyle = '#10b981';
+          ctx.lineWidth = 2;
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        const blink = p.invulnTimer > 0 && Math.floor(this.globalTime / 3) % 2 === 0;
+        if (!blink) {
+          this.drawPlayerShip(p.x, p.y, p.tilt);
+        }
+
+        if (p.shield > 0) {
+          ctx.strokeStyle = `rgba(56, 189, 248, ${0.32 + Math.sin(this.globalTime * 0.1) * 0.14})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 28, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
     }
 

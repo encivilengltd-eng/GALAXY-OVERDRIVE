@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Flame, Pause, Play, RotateCcw, Volume2, VolumeX, Wrench, Zap } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { Flame, Pause, Play, RotateCcw, Trophy, Volume2, VolumeX, Wrench, Zap } from 'lucide-react';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { HangarModal } from './components/HangarModal';
+import { MultiplayerLobbyModal } from './components/MultiplayerLobbyModal';
+import { PilotWallModal } from './components/PilotWallModal';
 import { TacticalSidebar } from './components/TacticalSidebar';
 import { TitleOverlay } from './components/TitleOverlay';
 import { WaveShopModal } from './components/WaveShopModal';
+import { auth } from './firebase';
 import { soundEngine } from './game/audio';
 import { ARENA_H, ARENA_W, GalaxyEngine } from './game/engine';
 import { getMissionSpec } from './game/missions';
+import { MultiplayerClient, type MpConnectionStatus } from './game/multiplayerClient';
+import type { MpRoomSnapshot } from './game/multiplayerTypes';
 import { SHIP_SPECS } from './game/ships';
 import { loadProfile, saveProfile } from './game/storage';
 import {
@@ -18,6 +25,28 @@ import {
   TacticalModuleId,
   UpgradeKey,
 } from './game/types';
+
+const CALLSIGN_KEY = 'galaxy_overdrive_callsign';
+
+function loadInitialCallsign(): string {
+  try {
+    const saved = window.localStorage.getItem(CALLSIGN_KEY);
+    if (saved && saved.trim()) return saved.trim().slice(0, 16);
+  } catch {
+    // ignore storage errors
+  }
+  return 'Commander';
+}
+
+function getInviteRoomCode(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('room') ?? '';
+    return raw.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6);
+  } catch {
+    return '';
+  }
+}
 
 function createInitialHud(profile: PilotProfile): HudSnapshot {
   const spec = SHIP_SPECS[profile.selectedShip];
@@ -65,13 +94,34 @@ export default function App() {
     soundEngine.setMuted(loaded.muted);
     return loaded;
   });
-  const [screen, setScreen] = useState<GameScreen>('TITLE_MENU');
+  const [initialRoomCode, setInitialRoomCode] = useState<string>(() => getInviteRoomCode());
+  const [screen, setScreen] = useState<GameScreen>(() =>
+    getInviteRoomCode() ? 'MP_LOBBY' : 'TITLE_MENU'
+  );
   const [hud, setHud] = useState<HudSnapshot>(() => createInitialHud(profile));
   const [waveCompleted, setWaveCompleted] = useState<number>(1);
   const [runSummary, setRunSummary] = useState<RunSummary | null>(null);
 
+  // Firebase Auth & Pilot Wall state
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [wallOpen, setWallOpen] = useState<boolean>(false);
+  const [wallInitialTab, setWallInitialTab] = useState<'leaderboard' | 'wall' | 'cloud'>('leaderboard');
+
+  // Co-Op Multiplayer state
+  const [callsign, setCallsign] = useState<string>(() => loadInitialCallsign());
+  const [mpStatus, setMpStatus] = useState<MpConnectionStatus>('disconnected');
+  const [mpRoom, setMpRoom] = useState<MpRoomSnapshot | null>(null);
+  const [mpLocalPlayerId, setMpLocalPlayerId] = useState<string | null>(null);
+  const [mpError, setMpError] = useState<string | null>(null);
+  const [mpBusy, setMpBusy] = useState<boolean>(false);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<GalaxyEngine | null>(null);
+  const mpClientRef = useRef<MultiplayerClient | null>(null);
+  const mpRoomRef = useRef<MpRoomSnapshot | null>(null);
+  const mpLocalPlayerIdRef = useRef<string | null>(null);
+  const mpPrevPhaseRef = useRef<MpRoomSnapshot['phase'] | null>(null);
   const profileRef = useRef<PilotProfile>(profile);
   const screenRef = useRef<GameScreen>(screen);
 
@@ -82,6 +132,23 @@ export default function App() {
   useEffect(() => {
     screenRef.current = screen;
   }, [screen]);
+
+  useEffect(() => {
+    mpRoomRef.current = mpRoom;
+  }, [mpRoom]);
+
+  useEffect(() => {
+    mpLocalPlayerIdRef.current = mpLocalPlayerId;
+  }, [mpLocalPlayerId]);
+
+  // Firebase Auth state readiness listener
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
 
   const updateProfile = useCallback((updater: (prev: PilotProfile) => PilotProfile) => {
     setProfile((prev) => {
@@ -102,12 +169,17 @@ export default function App() {
 
   const handleTogglePause = useCallback(() => {
     const current = screenRef.current;
+    const inCoOp = Boolean(mpRoomRef.current);
     if (current === 'PLAYING') {
-      engineRef.current?.setScreen('PAUSED');
+      if (!inCoOp) {
+        engineRef.current?.setScreen('PAUSED');
+      }
       setScreen('PAUSED');
       soundEngine.uiClick();
     } else if (current === 'PAUSED') {
-      engineRef.current?.setScreen('PLAYING');
+      if (!inCoOp) {
+        engineRef.current?.setScreen('PLAYING');
+      }
       setScreen('PLAYING');
       soundEngine.uiClick();
     }
@@ -153,18 +225,301 @@ export default function App() {
     };
   }, [handleToggleMute, handleTogglePause, updateProfile]);
 
+  // Initialize MultiplayerClient once
+  useEffect(() => {
+    const client = new MultiplayerClient();
+    client.setHandlers({
+      onConnectionChange: (status) => {
+        setMpStatus(status);
+      },
+      onError: (message) => {
+        setMpError(message);
+        setMpBusy(false);
+      },
+      onWelcome: (playerId, room) => {
+        setMpBusy(false);
+        setMpError(null);
+        setMpLocalPlayerId(playerId);
+        mpLocalPlayerIdRef.current = playerId;
+        setMpRoom(room);
+        mpRoomRef.current = room;
+        mpPrevPhaseRef.current = room.phase;
+        if (room.phase === 'LOBBY') {
+          engineRef.current?.setScreen('MP_LOBBY');
+          setScreen('MP_LOBBY');
+        } else if (room.phase === 'WAVE_SHOP') {
+          setWaveCompleted(room.wave);
+          engineRef.current?.startMultiplayerRun(profileRef.current, playerId, client, room);
+          engineRef.current?.applyMpState(room);
+          setScreen('WAVE_SHOP');
+        }
+      },
+      onState: (room) => {
+        const prevPhase = mpPrevPhaseRef.current;
+        mpPrevPhaseRef.current = room.phase;
+        setMpRoom(room);
+        mpRoomRef.current = room;
+
+        const engine = engineRef.current;
+        const playerId = mpLocalPlayerIdRef.current;
+        if (!engine || !playerId) return;
+
+        if (room.phase === 'LOBBY') {
+          engine.setScreen('MP_LOBBY');
+          setScreen('MP_LOBBY');
+          return;
+        }
+
+        if (room.phase === 'PLAYING') {
+          if (prevPhase === 'LOBBY' || prevPhase === 'GAME_OVER' || !engine.isMultiplayerActive()) {
+            setRunSummary(null);
+            engine.startMultiplayerRun(profileRef.current, playerId, client, room);
+            setScreen('PLAYING');
+          } else if (prevPhase === 'WAVE_SHOP') {
+            engine.launchMpWave(room);
+            setScreen('PLAYING');
+          } else {
+            engine.applyMpState(room);
+            setScreen('PLAYING');
+          }
+          return;
+        }
+
+        if (room.phase === 'WAVE_SHOP') {
+          setWaveCompleted(room.wave);
+          engine.applyMpState(room);
+          setScreen('WAVE_SHOP');
+          return;
+        }
+
+        if (room.phase === 'GAME_OVER') {
+          const snap = engine.getHudSnapshot();
+          const summary: RunSummary = {
+            score: snap.score,
+            totalScoreEarned: snap.totalScoreEarned,
+            highScore: Math.max(profileRef.current.highScore, snap.totalScoreEarned),
+            isNewBest: snap.totalScoreEarned > profileRef.current.highScore,
+            waveReached: room.wave,
+            enemiesDestroyed: snap.enemiesDestroyed,
+            bossesDefeated: snap.bossesDefeated,
+            scoreSpentInShop: 0,
+            maxCombo: snap.maxCombo,
+            shipUsed: profileRef.current.selectedShip,
+          };
+          setRunSummary(summary);
+          engine.applyMpState(room);
+          setScreen('GAME_OVER');
+          updateProfile((prev) => ({
+            ...prev,
+            highScore: Math.max(prev.highScore, summary.totalScoreEarned),
+            bestWave: Math.max(prev.bestWave, summary.waveReached),
+            bankedScore: prev.bankedScore + summary.score,
+            totalKills: prev.totalKills + summary.enemiesDestroyed,
+            runsPlayed: prev.runsPlayed + 1,
+          }));
+        }
+      },
+      onTick: (payload) => {
+        engineRef.current?.applyMpTick(payload);
+        setMpRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                wave: payload.wave,
+                waveKills: payload.waveKills,
+                waveTarget: payload.waveTarget,
+                teamScore: payload.teamScore,
+                bossTelegraph: payload.bossTelegraph,
+                players: payload.players,
+                enemies: payload.enemies,
+                stations: payload.stations,
+              }
+            : prev
+        );
+      },
+      onBanner: (title, subtitle, color) => {
+        engineRef.current?.showMpBanner(title, subtitle, color);
+      },
+      onEnemyBullets: (bullets) => {
+        engineRef.current?.spawnMpEnemyBullets(bullets);
+      },
+      onBossBeams: (beams) => {
+        engineRef.current?.spawnMpBossBeams(beams);
+      },
+      onSpecialHazards: (hazards) => {
+        engineRef.current?.spawnMpSpecialHazards(hazards);
+      },
+      onEnemyDestroyed: (evt) => {
+        engineRef.current?.handleMpEnemyDestroyed(evt);
+      },
+      onSpecialFx: (evt) => {
+        engineRef.current?.handleMpSpecialFx(evt);
+      },
+      onRevived: (evt) => {
+        engineRef.current?.handleMpRevived(evt);
+      },
+      onRemoteShots: (playerId, shots) => {
+        engineRef.current?.addRemoteShots(playerId, shots);
+      },
+    });
+    mpClientRef.current = client;
+
+    return () => {
+      client.disconnect();
+      mpClientRef.current = null;
+    };
+  }, [updateProfile]);
+
   const handleSelectShip = useCallback(
     (shipId: ShipId) => {
       soundEngine.unlock();
       soundEngine.uiClick();
-      updateProfile((prev) => ({ ...prev, selectedShip: shipId }));
+      updateProfile((prev) => {
+        const next = { ...prev, selectedShip: shipId };
+        if (mpRoomRef.current && mpClientRef.current) {
+          const spec = SHIP_SPECS[shipId];
+          mpClientRef.current.updateLoadout(
+            shipId,
+            spec.baseHp + next.upgrades.hull,
+            spec.baseShield + next.upgrades.shield
+          );
+        }
+        return next;
+      });
     },
     [updateProfile]
   );
 
+  const handleChangeCallsign = useCallback((next: string) => {
+    const cleaned = next.replace(/[\r\n\t<>]/g, '').slice(0, 16);
+    setCallsign(cleaned);
+    try {
+      window.localStorage.setItem(CALLSIGN_KEY, cleaned);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleOpenMultiplayer = useCallback(() => {
+    soundEngine.unlock();
+    soundEngine.uiClick();
+    setMpError(null);
+    engineRef.current?.setScreen('MP_LOBBY');
+    setScreen('MP_LOBBY');
+  }, []);
+
+  const handleOpenPilotWall = useCallback((tab: 'leaderboard' | 'wall' | 'cloud' = 'leaderboard') => {
+    soundEngine.unlock();
+    soundEngine.uiClick();
+    setWallInitialTab(tab);
+    setWallOpen(true);
+  }, []);
+
+  const handleJoinRoomFromWall = useCallback((roomCode: string) => {
+    setWallOpen(false);
+    setInitialRoomCode(roomCode);
+    setMpError(null);
+    engineRef.current?.setScreen('MP_LOBBY');
+    setScreen('MP_LOBBY');
+  }, []);
+
+  const handleRestoreCloudProfile = useCallback(
+    (cloud: {
+      callsign: string;
+      selectedShip: PilotProfile['selectedShip'];
+      highScore: number;
+      bestWave: number;
+      bankedScore: number;
+      totalKills: number;
+      runsPlayed: number;
+      upgrades: PilotProfile['upgrades'];
+    }) => {
+      handleChangeCallsign(cloud.callsign);
+      updateProfile((prev) => ({
+        ...prev,
+        selectedShip: cloud.selectedShip,
+        highScore: cloud.highScore,
+        bestWave: cloud.bestWave,
+        bankedScore: cloud.bankedScore,
+        totalKills: cloud.totalKills,
+        runsPlayed: cloud.runsPlayed,
+        upgrades: { ...cloud.upgrades },
+      }));
+    },
+    [handleChangeCallsign, updateProfile]
+  );
+
+  const handleCreateRoom = useCallback(() => {
+    const client = mpClientRef.current;
+    if (!client) return;
+    soundEngine.unlock();
+    soundEngine.uiClick();
+    const prof = profileRef.current;
+    const spec = SHIP_SPECS[prof.selectedShip];
+    setMpError(null);
+    setMpBusy(true);
+    client
+      .createRoom(
+        callsign.trim() || 'Commander',
+        prof.selectedShip,
+        spec.baseHp + prof.upgrades.hull,
+        spec.baseShield + prof.upgrades.shield
+      )
+      .catch((err: unknown) => {
+        setMpBusy(false);
+        setMpError(err instanceof Error ? err.message : 'Unable to create squadron room.');
+      });
+  }, [callsign]);
+
+  const handleJoinRoom = useCallback(
+    (code: string) => {
+      const client = mpClientRef.current;
+      if (!client) return;
+      soundEngine.unlock();
+      soundEngine.uiClick();
+      const prof = profileRef.current;
+      const spec = SHIP_SPECS[prof.selectedShip];
+      setMpError(null);
+      setMpBusy(true);
+      client
+        .joinRoom(
+          code,
+          callsign.trim() || 'Commander',
+          prof.selectedShip,
+          spec.baseHp + prof.upgrades.hull,
+          spec.baseShield + prof.upgrades.shield
+        )
+        .catch((err: unknown) => {
+          setMpBusy(false);
+          setMpError(err instanceof Error ? err.message : 'Unable to join room.');
+        });
+    },
+    [callsign]
+  );
+
+  const handleLeaveRoom = useCallback(() => {
+    soundEngine.uiClick();
+    mpClientRef.current?.leaveRoom();
+    engineRef.current?.disableMultiplayer();
+    setMpRoom(null);
+    mpRoomRef.current = null;
+    setMpLocalPlayerId(null);
+    mpLocalPlayerIdRef.current = null;
+    mpPrevPhaseRef.current = null;
+    setMpError(null);
+    setRunSummary(null);
+    engineRef.current?.setScreen('TITLE_MENU');
+    setScreen('TITLE_MENU');
+  }, []);
+
   const handleStartGame = useCallback(() => {
     soundEngine.unlock();
     soundEngine.uiClick();
+    if (mpRoomRef.current) {
+      mpClientRef.current?.rematch();
+      return;
+    }
+    engineRef.current?.disableMultiplayer();
     setRunSummary(null);
     setScreen('PLAYING');
     engineRef.current?.startRun(profileRef.current);
@@ -179,6 +534,15 @@ export default function App() {
 
   const handleReturnToTitle = useCallback(() => {
     soundEngine.uiClick();
+    if (mpRoomRef.current) {
+      mpClientRef.current?.leaveRoom();
+      engineRef.current?.disableMultiplayer();
+      setMpRoom(null);
+      mpRoomRef.current = null;
+      setMpLocalPlayerId(null);
+      mpLocalPlayerIdRef.current = null;
+      mpPrevPhaseRef.current = null;
+    }
     engineRef.current?.setScreen('TITLE_MENU');
     setScreen('TITLE_MENU');
   }, []);
@@ -225,6 +589,11 @@ export default function App() {
 
   const handleContinueNextWave = useCallback(() => {
     soundEngine.uiClick();
+    if (mpRoomRef.current && mpClientRef.current) {
+      const me = mpRoomRef.current.players.find((p) => p.id === mpLocalPlayerIdRef.current);
+      mpClientRef.current.setNextWaveReady(!(me?.nextWaveReady ?? false));
+      return;
+    }
     setScreen('PLAYING');
     engineRef.current?.launchNextWave();
   }, []);
@@ -251,7 +620,8 @@ export default function App() {
   const isInRun = screen === 'PLAYING' || screen === 'PAUSED' || screen === 'WAVE_SHOP';
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#050811] text-slate-100 select-none">
+    <ErrorBoundary>
+      <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#050811] text-slate-100 select-none">
       {/* Top HUD Bar */}
       <header className="h-14 shrink-0 flex items-center justify-between gap-4 px-4 sm:px-6 bg-[#090E1A] border-b border-slate-800/90 z-40">
         {/* Brand Wordmark */}
@@ -288,7 +658,7 @@ export default function App() {
               )}
               <span aria-hidden="true" className="text-slate-700 hidden md:inline">·</span>
               <div className="hidden md:block whitespace-nowrap text-slate-400">
-                Best {hud.highScore.toLocaleString()}
+                {mpRoom ? `Room ${mpRoom.code}` : `Best ${hud.highScore.toLocaleString()}`}
               </div>
             </>
           ) : (
@@ -302,6 +672,18 @@ export default function App() {
 
         {/* Utility Controls */}
         <div className="flex items-center gap-2 shrink-0">
+          {!isInRun && (
+            <button
+              type="button"
+              onClick={() => handleOpenPilotWall('leaderboard')}
+              aria-label="Open Pilot Wall"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#121A2C] hover:bg-[#19243D] border border-amber-400/40 text-xs font-medium text-amber-200 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Trophy className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden sm:inline">Pilot Wall</span>
+            </button>
+          )}
+
           {isInRun && (
             <button
               type="button"
@@ -422,7 +804,30 @@ export default function App() {
               profile={profile}
               onSelectShip={handleSelectShip}
               onStartGame={handleStartGame}
+              onOpenMultiplayer={handleOpenMultiplayer}
               onOpenHangar={handleOpenHangar}
+              onOpenPilotWall={() => handleOpenPilotWall('leaderboard')}
+            />
+          )}
+
+          {screen === 'MP_LOBBY' && (
+            <MultiplayerLobbyModal
+              profile={profile}
+              callsign={callsign}
+              initialRoomCode={initialRoomCode}
+              connectionStatus={mpStatus}
+              room={mpRoom}
+              localPlayerId={mpLocalPlayerId}
+              errorMessage={mpError}
+              busy={mpBusy}
+              onChangeCallsign={handleChangeCallsign}
+              onSelectShip={handleSelectShip}
+              onCreateRoom={handleCreateRoom}
+              onJoinRoom={handleJoinRoom}
+              onToggleReady={(ready) => mpClientRef.current?.toggleReady(ready)}
+              onStartMatch={() => mpClientRef.current?.startMatch()}
+              onLeaveRoom={handleLeaveRoom}
+              onBack={handleReturnToTitle}
             />
           )}
 
@@ -442,10 +847,13 @@ export default function App() {
               hud={hud}
               shipId={profile.selectedShip}
               upgrades={profile.upgrades}
+              mpRoom={mpRoom}
+              mpLocalPlayerId={mpLocalPlayerId}
               onRefillStation={(target) => engineRef.current?.refillAtStation(target)}
               onBuyPermanent={handleBuyPermanentInWaveShop}
               onBuyTactical={handleBuyTacticalInWaveShop}
               onContinue={handleContinueNextWave}
+              onForceNextWave={() => mpClientRef.current?.forceNextWave()}
             />
           )}
 
@@ -456,10 +864,12 @@ export default function App() {
                   className="text-3xl font-bold text-slate-50"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
-                  Mission Paused
+                  {mpRoom ? 'Squadron Menu' : 'Mission Paused'}
                 </h2>
                 <p className="text-xs text-slate-400 mt-1 font-mono tabular-nums">
-                  Wave {hud.wave} · Available Score {hud.score.toLocaleString()}
+                  {mpRoom
+                    ? `Room ${mpRoom.code} · Live Co-Op continues behind menu`
+                    : `Wave ${hud.wave} · Available Score ${hud.score.toLocaleString()}`}
                 </p>
 
                 <div className="mt-6 flex flex-col gap-2.5">
@@ -468,21 +878,23 @@ export default function App() {
                     onClick={handleTogglePause}
                     className="w-full py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors"
                   >
-                    Resume
+                    {mpRoom ? 'Return to Battle' : 'Resume'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleStartGame}
-                    className="w-full py-2.5 px-4 rounded-lg bg-[#141D31] hover:bg-[#1B2742] border border-slate-700/80 text-slate-100 font-medium text-sm transition-colors"
-                  >
-                    Restart Run
-                  </button>
+                  {!mpRoom && (
+                    <button
+                      type="button"
+                      onClick={handleStartGame}
+                      className="w-full py-2.5 px-4 rounded-lg bg-[#141D31] hover:bg-[#1B2742] border border-slate-700/80 text-slate-100 font-medium text-sm transition-colors"
+                    >
+                      Restart Run
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleReturnToTitle}
                     className="w-full py-2.5 px-4 rounded-lg bg-transparent hover:bg-slate-800/60 text-slate-400 hover:text-slate-200 font-medium text-sm transition-colors"
                   >
-                    Main Menu
+                    {mpRoom ? 'Leave Room' : 'Main Menu'}
                   </button>
                 </div>
               </div>
@@ -549,29 +961,86 @@ export default function App() {
                     </div>
                   </div>
 
+                  {mpRoom && (
+                    <div className="pt-3 border-t border-slate-800 space-y-2">
+                      <div className="flex items-baseline justify-between text-xs">
+                        <span className="font-semibold text-slate-200">
+                          Squadron Standings · {mpRoom.code}
+                        </span>
+                        <span className="font-mono tabular-nums text-amber-400">
+                          Team {mpRoom.teamScore.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {[...mpRoom.players]
+                          .sort((a, b) => b.score - a.score || b.kills - a.kills)
+                          .map((pl, rankIdx) => (
+                            <div
+                              key={pl.id}
+                              className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#0A101D] border border-slate-800 text-xs font-mono tabular-nums"
+                            >
+                              <span className="truncate font-sans font-semibold" style={{ color: pl.color }}>
+                                #{rankIdx + 1} {pl.name} {pl.id === mpLocalPlayerId ? '(You)' : ''}
+                              </span>
+                              <span className="text-slate-300 shrink-0">
+                                {pl.kills} kills · {pl.score.toLocaleString()}
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="pt-2 flex flex-wrap items-center gap-2.5">
+                    {mpRoom ? (
+                      mpRoom.hostId === mpLocalPlayerId ? (
+                        <button
+                          type="button"
+                          onClick={() => mpClientRef.current?.rematch()}
+                          className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                          <span>Host Rematch</span>
+                        </button>
+                      ) : (
+                        <div className="flex-1 py-2.5 px-4 rounded-lg bg-[#141D31] border border-slate-700/80 text-center text-xs text-slate-300">
+                          Waiting for host to launch rematch...
+                        </div>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleStartGame}
+                        className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                        <span>Play Again</span>
+                      </button>
+                    )}
+                    {!mpRoom && (
+                      <button
+                        type="button"
+                        onClick={handleOpenHangar}
+                        className="inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-[#141D31] hover:bg-[#1C2842] border border-slate-700/80 text-slate-100 font-semibold text-sm transition-colors whitespace-nowrap"
+                      >
+                        <Wrench className="w-4 h-4 text-amber-400" />
+                        <span>Hangar</span>
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={handleStartGame}
-                      className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap"
+                      onClick={() => handleOpenPilotWall('leaderboard')}
+                      className="inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-[#141D31] hover:bg-[#1C2842] border border-amber-400/40 text-amber-200 font-semibold text-sm transition-colors whitespace-nowrap"
                     >
-                      <RotateCcw className="w-4 h-4" />
-                      <span>Play Again</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleOpenHangar}
-                      className="inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-[#141D31] hover:bg-[#1C2842] border border-slate-700/80 text-slate-100 font-semibold text-sm transition-colors whitespace-nowrap"
-                    >
-                      <Wrench className="w-4 h-4 text-amber-400" />
-                      <span>Hangar</span>
+                      <Trophy className="w-4 h-4 text-amber-400" />
+                      <span>Pilot Wall</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleReturnToTitle}
                       className="w-full py-2 text-xs font-medium text-slate-400 hover:text-slate-200 transition-colors"
                     >
-                      Return to Main Menu
+                      {mpRoom ? 'Leave Room & Return to Menu' : 'Return to Main Menu'}
                     </button>
                   </div>
                 </div>
@@ -588,12 +1057,30 @@ export default function App() {
             upgrades={profile.upgrades}
             autoFire={profile.autoFire}
             isPlaying={screen === 'PLAYING'}
+            mpRoom={mpRoom}
+            mpLocalPlayerId={mpLocalPlayerId}
             onToggleAutoFire={handleToggleAutoFire}
             onTriggerDash={() => engineRef.current?.triggerDash()}
             onTriggerNova={() => engineRef.current?.triggerNova()}
           />
         )}
       </div>
+
+      <PilotWallModal
+        open={wallOpen}
+        authReady={authReady}
+        user={firebaseUser}
+        profile={profile}
+        callsign={callsign}
+        activeRoomCode={mpRoom?.code ?? null}
+        lastRunSummary={runSummary}
+        initialTab={wallInitialTab}
+        onClose={() => setWallOpen(false)}
+        onChangeCallsign={handleChangeCallsign}
+        onJoinRoomFromWall={handleJoinRoomFromWall}
+        onRestoreCloudProfile={handleRestoreCloudProfile}
+      />
     </div>
+    </ErrorBoundary>
   );
 }

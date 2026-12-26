@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowRight, BatteryCharging, Crosshair, Gauge, Heart, Shield, Sparkles, Wrench, Zap } from 'lucide-react';
 import { soundEngine } from '../game/audio';
 import { getMissionSpec } from '../game/missions';
+import type { MpRoomSnapshot } from '../game/multiplayerTypes';
 import { PERMANENT_UPGRADES, SHIP_SPECS, TACTICAL_MODULES } from '../game/ships';
 import { getUpgradeCost } from '../game/storage';
 import { HudSnapshot, PermanentUpgrades, ShipId, TacticalModuleId, UpgradeKey } from '../game/types';
@@ -14,10 +15,13 @@ interface WaveShopModalProps {
   hud: HudSnapshot;
   shipId: ShipId;
   upgrades: PermanentUpgrades;
+  mpRoom?: MpRoomSnapshot | null;
+  mpLocalPlayerId?: string | null;
   onRefillStation: (target: 'reactor' | 'shield' | 'hull' | 'all') => void;
   onBuyPermanent: (key: UpgradeKey, cost: number) => void;
   onBuyTactical: (moduleId: TacticalModuleId, cost: number) => void;
   onContinue: () => void;
+  onForceNextWave?: () => void;
 }
 
 const UPGRADE_ICONS: Record<UpgradeKey, typeof Crosshair> = {
@@ -33,16 +37,23 @@ export function WaveShopModal({
   hud,
   shipId,
   upgrades,
+  mpRoom,
+  mpLocalPlayerId,
   onRefillStation,
   onBuyPermanent,
   onBuyTactical,
   onContinue,
+  onForceNextWave,
 }: WaveShopModalProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [isChargingAnim, setIsChargingAnim] = useState(false);
   const nextWave = waveCompleted + 1;
   const nextMission = getMissionSpec(nextWave);
   const activeShip = SHIP_SPECS[shipId];
+  const isCoOp = Boolean(mpRoom);
+  const mpLocalPlayer = mpRoom?.players.find((p) => p.id === mpLocalPlayerId) ?? null;
+  const mpReadyCount = mpRoom ? mpRoom.players.filter((p) => p.nextWaveReady).length : 0;
+  const mpIsHost = Boolean(mpRoom && mpLocalPlayerId && mpRoom.hostId === mpLocalPlayerId);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -89,21 +100,51 @@ export function WaveShopModal({
             </h2>
           </div>
 
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center gap-4">
             <div className="text-left sm:text-right">
               <div className="text-xs text-slate-400">Available Score</div>
               <div className="text-2xl font-bold text-amber-400 font-mono tabular-nums">
                 {hud.score.toLocaleString()}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onContinue}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
-            >
-              <span>Launch Wave {nextWave}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            {isCoOp && mpRoom ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onContinue}
+                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg font-semibold text-sm transition-colors whitespace-nowrap shrink-0 ${
+                    mpLocalPlayer?.nextWaveReady
+                      ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                      : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                  }`}
+                >
+                  <span>
+                    {mpLocalPlayer?.nextWaveReady
+                      ? `Ready (${mpReadyCount}/${mpRoom.players.length})`
+                      : `Ready · ${mpReadyCount}/${mpRoom.players.length}`}
+                  </span>
+                </button>
+                {mpIsHost && onForceNextWave && (
+                  <button
+                    type="button"
+                    onClick={onForceNextWave}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <span>Launch</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={onContinue}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+              >
+                <span>Launch Wave {nextWave}</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
 
