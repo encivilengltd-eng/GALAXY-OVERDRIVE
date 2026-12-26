@@ -8,8 +8,11 @@ import type {
   MpTickPayload,
   ServerToClientMessage,
 } from './multiplayerTypes';
+import { CloudCoopClient } from './cloudCoopClient';
 import type { PlayerSpecialId } from './missions';
 import type { ShipId } from './types';
+
+export type MpTransportMode = 'ws' | 'cloud';
 
 export type MpConnectionStatus =
   | 'disconnected'
@@ -112,6 +115,7 @@ export function isUsingCustomOrEnvServer(): boolean {
 
 export interface MultiplayerClientHandlers {
   onConnectionChange?: (status: MpConnectionStatus) => void;
+  onModeChange?: (mode: MpTransportMode) => void;
   onWelcome?: (playerId: string, room: MpRoomSnapshot) => void;
   onState?: (room: MpRoomSnapshot) => void;
   onTick?: (payload: MpTickPayload) => void;
@@ -128,6 +132,8 @@ export interface MultiplayerClientHandlers {
 
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
+  private cloud = new CloudCoopClient();
+  private mode: MpTransportMode = 'ws';
   private handlers: MultiplayerClientHandlers = {};
   private status: MpConnectionStatus = 'disconnected';
   private manualClose = false;
@@ -144,10 +150,27 @@ export class MultiplayerClient {
 
   public setHandlers(handlers: MultiplayerClientHandlers): void {
     this.handlers = handlers;
+    this.cloud.setHandlers(handlers);
   }
 
   public getStatus(): MpConnectionStatus {
-    return this.status;
+    return this.mode === 'cloud' ? this.cloud.getStatus() : this.status;
+  }
+
+  public getMode(): MpTransportMode {
+    return this.mode;
+  }
+
+  private setMode(next: MpTransportMode): void {
+    if (this.mode === next) return;
+    this.mode = next;
+    this.handlers.onModeChange?.(next);
+  }
+
+  public useCloudMode(): void {
+    this.disconnect();
+    this.setMode('cloud');
+    this.setStatus('disconnected');
   }
 
   public setCustomServerUrl(raw: string): string {
@@ -160,6 +183,9 @@ export class MultiplayerClient {
     this.reconnectAttempts = 0;
     this.probePromise = null;
     this.disconnect();
+    if (normalized) {
+      this.setMode('ws');
+    }
     return normalized || '';
   }
 
@@ -190,13 +216,14 @@ export class MultiplayerClient {
   public async probeServer(force = false): Promise<boolean> {
     const wsUrl = this.getWsUrl();
     if (!this.isSameOriginTarget(wsUrl)) {
+      this.setMode('ws');
       if (this.status === 'unavailable') this.setStatus('disconnected');
       return true;
     }
     if (this.probePromise && !force) return this.probePromise;
 
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
+    const timer = window.setTimeout(() => controller.abort(), 3000);
 
     this.probePromise = (async () => {
       try {
@@ -207,31 +234,35 @@ export class MultiplayerClient {
         });
         window.clearTimeout(timer);
         if (!res.ok) {
-          this.setStatus('unavailable');
+          this.setMode('cloud');
+          this.setStatus('disconnected');
           return false;
         }
         const ct = res.headers.get('content-type') ?? '';
         if (!ct.includes('application/json')) {
-          this.setStatus('unavailable');
+          this.setMode('cloud');
+          this.setStatus('disconnected');
           return false;
         }
         const data = (await res.json()) as { ok?: unknown };
         if (data?.ok === true) {
+          this.setMode('ws');
           if (this.status === 'unavailable') this.setStatus('disconnected');
           return true;
         }
-        this.setStatus('unavailable');
+        this.setMode('cloud');
+        this.setStatus('disconnected');
         return false;
       } catch {
         window.clearTimeout(timer);
-        this.setStatus('unavailable');
+        this.setMode('cloud');
+        this.setStatus('disconnected');
         return false;
       }
     })();
 
     const ok = await this.probePromise;
     if (!ok) {
-      // Allow manual re-probe later
       this.probePromise = null;
     }
     return ok;
@@ -474,6 +505,7 @@ export class MultiplayerClient {
     this.manualClose = true;
     this.pendingQueue = [];
     this.clearTimers();
+    this.cloud.leaveRoom();
     if (this.ws) {
       try {
         if (this.ws.readyState === WebSocket.OPEN) {
@@ -489,6 +521,19 @@ export class MultiplayerClient {
   }
 
   public async createRoom(name: string, shipId: ShipId, maxHp: number, maxShield: number): Promise<void> {
+    if (this.mode === 'ws') {
+      const wsUrl = this.getWsUrl();
+      if (this.isSameOriginTarget(wsUrl) && !this.hasEverConnected) {
+        const hasWs = await this.probeServer();
+        if (!hasWs) {
+          this.setMode('cloud');
+        }
+      }
+    }
+    if (this.mode === 'cloud') {
+      await this.cloud.createRoom(name, shipId, maxHp, maxShield);
+      return;
+    }
     await this.connect();
     this.sendRaw({ type: 'room:create', name, shipId, maxHp, maxShield });
   }
@@ -500,35 +545,76 @@ export class MultiplayerClient {
     maxHp: number,
     maxShield: number
   ): Promise<void> {
+    if (this.mode === 'ws') {
+      const wsUrl = this.getWsUrl();
+      if (this.isSameOriginTarget(wsUrl) && !this.hasEverConnected) {
+        const hasWs = await this.probeServer();
+        if (!hasWs) {
+          this.setMode('cloud');
+        }
+      }
+    }
+    if (this.mode === 'cloud') {
+      await this.cloud.joinRoom(code, name, shipId, maxHp, maxShield);
+      return;
+    }
     await this.connect();
     this.sendRaw({ type: 'room:join', code, name, shipId, maxHp, maxShield });
   }
 
   public leaveRoom(): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.leaveRoom();
+      return;
+    }
     this.sendRaw({ type: 'room:leave' });
   }
 
   public updateLoadout(shipId: ShipId, maxHp: number, maxShield: number, name?: string): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.updateLoadout(shipId, maxHp, maxShield, name);
+      return;
+    }
     this.sendReliable({ type: 'room:update_loadout', name, shipId, maxHp, maxShield });
   }
 
   public toggleReady(ready: boolean): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.toggleReady(ready);
+      return;
+    }
     this.sendReliable({ type: 'room:toggle_ready', ready });
   }
 
   public startMatch(): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.startMatch();
+      return;
+    }
     this.sendReliable({ type: 'room:start' });
   }
 
   public setNextWaveReady(ready: boolean): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.setNextWaveReady(ready);
+      return;
+    }
     this.sendReliable({ type: 'room:next_wave_ready', ready });
   }
 
   public forceNextWave(): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.forceNextWave();
+      return;
+    }
     this.sendReliable({ type: 'room:force_next_wave' });
   }
 
   public rematch(): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.rematch();
+      return;
+    }
     this.sendReliable({ type: 'room:rematch' });
   }
 
@@ -544,11 +630,19 @@ export class MultiplayerClient {
     alive: boolean;
     score: number;
   }): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.sendPlayerState(state);
+      return;
+    }
     this.sendRaw({ type: 'player:state', ...state });
   }
 
   public sendPlayerFire(shots: MpPlayerShot[]): void {
     if (shots.length === 0) return;
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.sendPlayerFire(shots);
+      return;
+    }
     this.sendRaw({ type: 'player:fire', shots: shots.slice(0, 12) });
   }
 
@@ -559,14 +653,26 @@ export class MultiplayerClient {
     x: number,
     y: number
   ): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.sendPlayerSpecial(specialId, name, color, x, y);
+      return;
+    }
     this.sendRaw({ type: 'player:special', specialId, name, color, x, y });
   }
 
   public sendRevivePulse(targetId: string, delta: number): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.sendRevivePulse(targetId, delta);
+      return;
+    }
     this.sendRaw({ type: 'player:revive_pulse', targetId, delta });
   }
 
   public sendEnemyHit(enemyId: number, damage: number): void {
+    if (this.mode === 'cloud' || this.cloud.isActive()) {
+      this.cloud.sendEnemyHit(enemyId, damage);
+      return;
+    }
     this.sendRaw({ type: 'enemy:hit', enemyId, damage });
   }
 }

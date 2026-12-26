@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Check, Copy, LogIn, Play, RefreshCw, Server, Users } from 'lucide-react';
-import type { MpConnectionStatus } from '../game/multiplayerClient';
+import { ArrowLeft, Check, Cloud, Copy, LogIn, Play, RefreshCw, Server, Users } from 'lucide-react';
+import type { MpConnectionStatus, MpTransportMode } from '../game/multiplayerClient';
 import { MP_MAX_PLAYERS, type MpRoomSnapshot } from '../game/multiplayerTypes';
 import { SHIP_LIST, SHIP_SPECS } from '../game/ships';
 import type { PilotProfile, ShipId } from '../game/types';
@@ -11,6 +11,9 @@ interface MultiplayerLobbyModalProps {
   callsign: string;
   initialRoomCode: string;
   connectionStatus: MpConnectionStatus;
+  transportMode: MpTransportMode;
+  authReady: boolean;
+  isSignedIn: boolean;
   serverUrl: string;
   hasCustomServerUrl: boolean;
   room: MpRoomSnapshot | null;
@@ -21,10 +24,12 @@ interface MultiplayerLobbyModalProps {
   onSelectShip: (shipId: ShipId) => void;
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
+  onSignInGoogle: () => void;
   onToggleReady: (ready: boolean) => void;
   onStartMatch: () => void;
   onLeaveRoom: () => void;
   onSaveServerUrl: (rawUrl: string) => void;
+  onUseCloudMode: () => void;
   onRetryConnection: () => void;
   onBack: () => void;
 }
@@ -34,6 +39,9 @@ export function MultiplayerLobbyModal({
   callsign,
   initialRoomCode,
   connectionStatus,
+  transportMode,
+  authReady,
+  isSignedIn,
   serverUrl,
   hasCustomServerUrl,
   room,
@@ -44,10 +52,12 @@ export function MultiplayerLobbyModal({
   onSelectShip,
   onCreateRoom,
   onJoinRoom,
+  onSignInGoogle,
   onToggleReady,
   onStartMatch,
   onLeaveRoom,
   onSaveServerUrl,
+  onUseCloudMode,
   onRetryConnection,
   onBack,
 }: MultiplayerLobbyModalProps) {
@@ -64,7 +74,9 @@ export function MultiplayerLobbyModal({
     setServerDraft(hasCustomServerUrl ? serverUrl : '');
   }, [hasCustomServerUrl, serverUrl]);
 
-  const isUnavailable = connectionStatus === 'unavailable';
+  const isCloud = transportMode === 'cloud';
+  const needsCloudAuth = isCloud && (!authReady || !isSignedIn);
+  const isUnavailable = !isCloud && connectionStatus === 'unavailable';
   const showServerSettings = !room && (isUnavailable || showServerPanel);
 
   const localPlayer = room?.players.find((p) => p.id === localPlayerId) ?? null;
@@ -159,23 +171,43 @@ export function MultiplayerLobbyModal({
                     {isUnavailable ? 'Multiplayer Server Not Available on This Host' : 'Multiplayer Server Endpoint'}
                   </h3>
                   <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
-                    {isUnavailable
-                      ? 'Static hosts like Vercel cannot run live WebSocket rooms. Deploy the included server.ts host (for example via render.yaml on Render or Railway) and enter its WSS URL below, or set VITE_MP_SERVER_URL in your hosting settings.'
-                      : 'Leave blank to use the built-in server on this host, or enter a custom WebSocket server URL.'}
+                    {isCloud
+                      ? 'Cloud Co-Op is active and works directly on this site with no extra server setup. Optionally enter a custom WebSocket server URL below to switch modes.'
+                      : isUnavailable
+                        ? 'No WebSocket server responded at this URL. Switch to built-in Cloud Co-Op to play immediately, or enter a working WSS server URL.'
+                        : 'Connected via WebSocket mode. Leave blank to use the built-in server on this host, or switch to Cloud Co-Op.'}
                   </p>
                   <div className="text-[11px] font-mono text-slate-400 break-all">
-                    Current endpoint: <span className="text-sky-300">{serverUrl}</span>
+                    Active mode:{' '}
+                    <span className="text-emerald-300">
+                      {isCloud ? 'Cloud Co-Op (Live)' : `WebSocket (${serverUrl})`}
+                    </span>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={onRetryConnection}
-                  disabled={busy}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141D31] hover:bg-[#1C2842] border border-slate-700/80 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Retry</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {!isCloud && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUseCloudMode();
+                        setShowServerPanel(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-xs font-semibold text-emerald-200 transition-colors whitespace-nowrap"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>Use Cloud Co-Op</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onRetryConnection}
+                    disabled={busy}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141D31] hover:bg-[#1C2842] border border-slate-700/80 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
@@ -183,7 +215,7 @@ export function MultiplayerLobbyModal({
                   type="text"
                   value={serverDraft}
                   onChange={(e) => setServerDraft(e.target.value)}
-                  placeholder="wss://galaxy-overdrive-mp.onrender.com/ws"
+                  placeholder="Optional: wss://your-server.onrender.com/ws"
                   aria-label="Custom multiplayer WebSocket server URL"
                   className="flex-1 px-3.5 py-2 rounded-lg bg-[#090F1C] border border-slate-700/80 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-400"
                 />
@@ -202,7 +234,7 @@ export function MultiplayerLobbyModal({
                   )}
                   <button
                     type="submit"
-                    disabled={busy}
+                    disabled={busy || !serverDraft.trim()}
                     className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-xs whitespace-nowrap"
                   >
                     Save &amp; Connect
@@ -225,71 +257,99 @@ export function MultiplayerLobbyModal({
             <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
               {/* Left: Pilot Callsign & Create / Join Controls */}
               <div className="md:col-span-6 space-y-5">
-                <div className="space-y-1.5">
-                  <label htmlFor="mp-callsign" className="block text-xs font-semibold text-slate-200">
-                    Pilot Callsign
-                  </label>
-                  <input
-                    id="mp-callsign"
-                    type="text"
-                    maxLength={16}
-                    value={callsign}
-                    onChange={(e) => onChangeCallsign(e.target.value)}
-                    placeholder="Commander"
-                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#090F1C] border border-slate-700/80 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                </div>
-
-                <div className="p-4 rounded-xl bg-[#0A101D] border border-slate-800 space-y-3">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-100">Host a New Squadron</h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Creates a private 5-character room code for up to 4 friends. Enemies and commanders scale with your squad size.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={onCreateRoom}
-                    className="w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap"
-                  >
-                    <Users className="w-4 h-4" />
-                    <span>{busy ? 'Creating Room...' : 'Create Squadron Room'}</span>
-                  </button>
-                </div>
-
-                <form
-                  onSubmit={handleJoinSubmit}
-                  className="p-4 rounded-xl bg-[#0A101D] border border-slate-800 space-y-3"
-                >
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-100">Join with Room Code</h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Enter a friend&apos;s room code or open their invite link directly.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2.5">
-                    <input
-                      type="text"
-                      maxLength={6}
-                      value={joinCode}
-                      onChange={(e) =>
-                        setJoinCode(e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6))
-                      }
-                      placeholder="ABC12"
-                      aria-label="Room code"
-                      className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#090F1C] border border-slate-700/80 text-sm font-mono tracking-widest text-slate-100 placeholder-slate-600 uppercase focus:outline-none focus:border-sky-400"
-                    />
+                {needsCloudAuth ? (
+                  <div className="p-6 rounded-xl bg-[#0A101D] border border-slate-800 space-y-4 text-center">
+                    <div className="w-12 h-12 rounded-xl bg-sky-500/15 border border-sky-400/40 flex items-center justify-center mx-auto">
+                      <Cloud className="w-6 h-6 text-sky-400" />
+                    </div>
+                    <div className="space-y-1.5">
+                      <h3 className="text-base font-bold text-slate-50">
+                        {authReady ? 'Sign In to Play Cloud Co-Op' : 'Connecting Cloud Co-Op...'}
+                      </h3>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        Sign in with Google to host or join live 4-player squadron rooms right from
+                        your browser — no extra server setup needed.
+                      </p>
+                    </div>
                     <button
-                      type="submit"
-                      disabled={busy || joinCode.trim().length < 4}
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap shrink-0"
+                      type="button"
+                      disabled={busy || !authReady}
+                      onClick={onSignInGoogle}
+                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap"
                     >
                       <LogIn className="w-4 h-4" />
-                      <span>Join Room</span>
+                      <span>{busy ? 'Signing in...' : 'Sign In with Google'}</span>
                     </button>
                   </div>
-                </form>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <label htmlFor="mp-callsign" className="block text-xs font-semibold text-slate-200">
+                        Pilot Callsign
+                      </label>
+                      <input
+                        id="mp-callsign"
+                        type="text"
+                        maxLength={16}
+                        value={callsign}
+                        onChange={(e) => onChangeCallsign(e.target.value)}
+                        placeholder="Commander"
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#090F1C] border border-slate-700/80 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+
+                    <div className="p-4 rounded-xl bg-[#0A101D] border border-slate-800 space-y-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-100">Host a New Squadron</h3>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Creates a private 5-character room code for up to 4 friends. Enemies and commanders scale with your squad size.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={onCreateRoom}
+                        className="w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap"
+                      >
+                        <Users className="w-4 h-4" />
+                        <span>{busy ? 'Creating Room...' : 'Create Squadron Room'}</span>
+                      </button>
+                    </div>
+
+                    <form
+                      onSubmit={handleJoinSubmit}
+                      className="p-4 rounded-xl bg-[#0A101D] border border-slate-800 space-y-3"
+                    >
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-100">Join with Room Code</h3>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Enter a friend&apos;s room code or open their invite link directly.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <input
+                          type="text"
+                          maxLength={6}
+                          value={joinCode}
+                          onChange={(e) =>
+                            setJoinCode(e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6))
+                          }
+                          placeholder="ABC12"
+                          aria-label="Room code"
+                          className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#090F1C] border border-slate-700/80 text-sm font-mono tracking-widest text-slate-100 placeholder-slate-600 uppercase focus:outline-none focus:border-sky-400"
+                        />
+                        <button
+                          type="submit"
+                          disabled={busy || joinCode.trim().length < 4}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <LogIn className="w-4 h-4" />
+                          <span>Join Room</span>
+                        </button>
+                      </div>
+                    </form>
+                  </>
+                )}
               </div>
 
               {/* Right: Select Your Ship Class */}

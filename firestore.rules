@@ -30,6 +30,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 6 && code.matches('^[A-Z0-9]+$');
+    }
+
     function isValidShipId(shipId) {
       return shipId is string && shipId in ['vanguard', 'phantom', 'aegis', 'solaris', 'tempest', 'valkyrie'];
     }
@@ -118,6 +122,106 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCoopRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'code', 'hostUid', 'hostSessionId', 'phase', 'wave',
+          'waveKills', 'waveTarget', 'teamScore', 'playerCount',
+          'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'hostUid', 'hostSessionId', 'phase', 'wave',
+          'waveKills', 'waveTarget', 'teamScore', 'playerCount',
+          'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.code is string && data.code == roomCode
+        && data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128
+        && data.hostSessionId is string && data.hostSessionId.size() >= 1 && data.hostSessionId.size() <= 64
+        && data.phase is string && data.phase in ['LOBBY', 'PLAYING', 'WAVE_SHOP', 'GAME_OVER']
+        && data.wave is number && data.wave >= 1 && data.wave <= 999
+        && data.waveKills is number && data.waveKills >= 0 && data.waveKills <= 10000
+        && data.waveTarget is number && data.waveTarget >= 1 && data.waveTarget <= 10000
+        && data.teamScore is number && data.teamScore >= 0 && data.teamScore <= 100000000
+        && data.playerCount is number && data.playerCount >= 1 && data.playerCount <= 4
+        && data.visibility is string && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoopPlayer(data, sessionId) {
+      return data.keys().hasAll([
+          'sessionId', 'ownerId', 'name', 'shipId', 'color',
+          'maxHp', 'maxShield', 'ready', 'nextWaveReady',
+          'x', 'y', 'tilt', 'dashing', 'hp', 'shield', 'alive', 'score',
+          'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'ownerId', 'name', 'shipId', 'color',
+          'maxHp', 'maxShield', 'ready', 'nextWaveReady',
+          'x', 'y', 'tilt', 'dashing', 'hp', 'shield', 'alive', 'score',
+          'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.sessionId is string && data.sessionId == sessionId
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 16
+        && isValidShipId(data.shipId)
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
+        && data.maxHp is number && data.maxHp >= 3 && data.maxHp <= 20
+        && data.maxShield is number && data.maxShield >= 0 && data.maxShield <= 15
+        && data.ready is bool
+        && data.nextWaveReady is bool
+        && data.x is number && data.x >= -100 && data.x <= 900
+        && data.y is number && data.y >= -100 && data.y <= 1000
+        && data.tilt is number && data.tilt >= -2 && data.tilt <= 2
+        && data.dashing is bool
+        && data.hp is number && data.hp >= 0 && data.hp <= 20
+        && data.shield is number && data.shield >= 0 && data.shield <= 15
+        && data.alive is bool
+        && data.score is number && data.score >= 0 && data.score <= 100000000
+        && data.visibility is string && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoopSignal(data) {
+      return data.keys().hasAll([
+          'fromSession', 'toSession', 'ownerId', 'kind', 'payload', 'visibility', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'fromSession', 'toSession', 'ownerId', 'kind', 'payload', 'visibility', 'createdAt'
+        ])
+        && data.fromSession is string && data.fromSession.size() >= 1 && data.fromSession.size() <= 64
+        && data.toSession is string && data.toSession.size() >= 1 && data.toSession.size() <= 64
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.kind is string && data.kind in ['offer', 'answer', 'ice']
+        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 16000
+        && data.visibility is string && data.visibility == 'public'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCoopRelayState(data) {
+      return data.keys().hasAll(['hostUid', 'seq', 'payload', 'visibility', 'updatedAt'])
+        && data.keys().hasOnly(['hostUid', 'seq', 'payload', 'visibility', 'updatedAt'])
+        && data.hostUid is string && data.hostUid == request.auth.uid
+        && data.seq is number && data.seq >= 0 && data.seq <= 100000000
+        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 60000
+        && data.visibility is string && data.visibility == 'public'
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoopInput(data) {
+      return data.keys().hasAll(['ownerId', 'fromSession', 'payload', 'visibility', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'fromSession', 'payload', 'visibility', 'createdAt'])
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.fromSession is string && data.fromSession.size() >= 1 && data.fromSession.size() <= 64
+        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 8000
+        && data.visibility is string && data.visibility == 'public'
+        && data.createdAt is timestamp;
+    }
+
+    function isRoomHost(roomCode) {
+      return get(/databases/$(database)/documents/coop_rooms/$(roomCode)).data.hostUid == request.auth.uid;
+    }
+
     // Global Hall of Fame Leaderboard Wall (public to signed-in pilots, owner-write only)
     match /pilot_scores/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && existing().visibility == 'public';
@@ -197,6 +301,131 @@ service cloud.firestore {
         ]);
 
       allow delete: if isVerified() && isOwner(userId) && isValidId(userId) && docId == 'profile';
+    }
+
+    // Cloud Co-Op Multiplayer Rooms (code-gated lookup, no list scraping)
+    match /coop_rooms/{roomCode} {
+      allow get: if isSignedIn() && isValidRoomCode(roomCode) && existing().visibility == 'public';
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidRoomCode(roomCode)
+        && isValidCoopRoom(incoming(), roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidRoomCode(roomCode)
+        && existing().hostUid == request.auth.uid
+        && isValidCoopRoom(incoming(), roomCode)
+        && incoming().hostUid == existing().hostUid
+        && incoming().code == existing().code
+        && incoming().visibility == existing().visibility
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'hostSessionId', 'phase', 'wave', 'waveKills', 'waveTarget',
+          'teamScore', 'playerCount', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidRoomCode(roomCode) && existing().hostUid == request.auth.uid;
+
+      // Connected players in the room (each pilot writes only their own session doc)
+      match /players/{sessionId} {
+        allow get: if isSignedIn() && isValidRoomCode(roomCode) && isValidId(sessionId) && existing().visibility == 'public';
+        allow list: if isSignedIn() && isValidRoomCode(roomCode) && existing().visibility == 'public';
+
+        allow create: if isVerified()
+          && isValidRoomCode(roomCode)
+          && isValidId(sessionId)
+          && isValidCoopPlayer(incoming(), sessionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidRoomCode(roomCode)
+          && isValidId(sessionId)
+          && existing().ownerId == request.auth.uid
+          && isValidCoopPlayer(incoming(), sessionId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().sessionId == existing().sessionId
+          && incoming().visibility == existing().visibility
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'shipId', 'color', 'maxHp', 'maxShield', 'ready', 'nextWaveReady',
+            'x', 'y', 'tilt', 'dashing', 'hp', 'shield', 'alive', 'score', 'updatedAt'
+          ]);
+
+        allow delete: if isVerified()
+          && isValidRoomCode(roomCode)
+          && isValidId(sessionId)
+          && (existing().ownerId == request.auth.uid || isRoomHost(roomCode));
+      }
+
+      // WebRTC signaling messages (immutable SDP/ICE envelopes)
+      match /signals/{signalId} {
+        allow get: if isSignedIn() && isValidRoomCode(roomCode) && isValidId(signalId) && existing().visibility == 'public';
+        allow list: if isSignedIn() && isValidRoomCode(roomCode) && existing().visibility == 'public';
+
+        allow create: if isVerified()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && isValidCoopSignal(incoming())
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerified()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && (existing().ownerId == request.auth.uid || isRoomHost(roomCode));
+      }
+
+      // Host-only live room relay snapshot (fallback for strict NATs where WebRTC is blocked)
+      match /relay/{docId} {
+        allow get: if isSignedIn() && isValidRoomCode(roomCode) && docId == 'state' && existing().visibility == 'public';
+        allow list: if false;
+
+        allow create: if isVerified()
+          && isValidRoomCode(roomCode)
+          && docId == 'state'
+          && isRoomHost(roomCode)
+          && isValidCoopRelayState(incoming())
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidRoomCode(roomCode)
+          && docId == 'state'
+          && isRoomHost(roomCode)
+          && isValidCoopRelayState(incoming())
+          && incoming().hostUid == existing().hostUid
+          && incoming().visibility == existing().visibility
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['seq', 'payload', 'updatedAt']);
+
+        allow delete: if isVerified() && isValidRoomCode(roomCode) && docId == 'state' && isRoomHost(roomCode);
+      }
+
+      // Guest -> Host input events (fallback when WebRTC is blocked)
+      match /inputs/{inputId} {
+        allow get: if isSignedIn() && isValidRoomCode(roomCode) && isValidId(inputId) && existing().visibility == 'public';
+        allow list: if isSignedIn() && isValidRoomCode(roomCode) && existing().visibility == 'public';
+
+        allow create: if isVerified()
+          && isValidRoomCode(roomCode)
+          && isValidId(inputId)
+          && isValidCoopInput(incoming())
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerified()
+          && isValidRoomCode(roomCode)
+          && isValidId(inputId)
+          && (existing().ownerId == request.auth.uid || isRoomHost(roomCode));
+      }
     }
   }
 }

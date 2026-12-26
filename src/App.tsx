@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, signInWithPopup, type User } from 'firebase/auth';
 import { Flame, Pause, Play, RotateCcw, Trophy, Volume2, VolumeX, Wrench, Zap } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HangarModal } from './components/HangarModal';
@@ -8,7 +8,7 @@ import { PilotWallModal } from './components/PilotWallModal';
 import { TacticalSidebar } from './components/TacticalSidebar';
 import { TitleOverlay } from './components/TitleOverlay';
 import { WaveShopModal } from './components/WaveShopModal';
-import { auth } from './firebase';
+import { auth, getFriendlyFirestoreMessage, googleProvider } from './firebase';
 import { soundEngine } from './game/audio';
 import { ARENA_H, ARENA_W, GalaxyEngine } from './game/engine';
 import { getMissionSpec } from './game/missions';
@@ -18,6 +18,7 @@ import {
   MultiplayerClient,
   saveCustomServerUrl,
   type MpConnectionStatus,
+  type MpTransportMode,
 } from './game/multiplayerClient';
 import type { MpRoomSnapshot } from './game/multiplayerTypes';
 import { SHIP_SPECS } from './game/ships';
@@ -117,6 +118,7 @@ export default function App() {
   // Co-Op Multiplayer state
   const [callsign, setCallsign] = useState<string>(() => loadInitialCallsign());
   const [mpStatus, setMpStatus] = useState<MpConnectionStatus>('disconnected');
+  const [mpMode, setMpMode] = useState<MpTransportMode>('ws');
   const [mpServerUrl, setMpServerUrl] = useState<string>(() => getActiveMpServerUrl());
   const [mpHasCustomUrl, setMpHasCustomUrl] = useState<boolean>(() => isUsingCustomOrEnvServer());
   const [mpRoom, setMpRoom] = useState<MpRoomSnapshot | null>(null);
@@ -239,6 +241,9 @@ export default function App() {
     client.setHandlers({
       onConnectionChange: (status) => {
         setMpStatus(status);
+      },
+      onModeChange: (mode) => {
+        setMpMode(mode);
       },
       onError: (message) => {
         setMpError(message);
@@ -444,6 +449,33 @@ export default function App() {
     }
   }, []);
 
+  const handleSignInForCoop = useCallback(() => {
+    soundEngine.unlock();
+    soundEngine.uiClick();
+    setMpError(null);
+    setMpBusy(true);
+    signInWithPopup(auth, googleProvider)
+      .then(() => {
+        setMpBusy(false);
+        setMpError(null);
+      })
+      .catch((err: unknown) => {
+        setMpBusy(false);
+        setMpError(getFriendlyFirestoreMessage(err));
+      });
+  }, []);
+
+  const handleUseCloudMode = useCallback(() => {
+    const client = mpClientRef.current;
+    if (!client) return;
+    soundEngine.uiClick();
+    saveCustomServerUrl('');
+    setMpServerUrl(getActiveMpServerUrl());
+    setMpHasCustomUrl(false);
+    setMpError(null);
+    client.useCloudMode();
+  }, []);
+
   const handleRetryMpConnection = useCallback(() => {
     const client = mpClientRef.current;
     if (!client) return;
@@ -455,9 +487,7 @@ export default function App() {
       .then((ok) => {
         if (!ok) {
           setMpBusy(false);
-          setMpError(
-            'No WebSocket multiplayer server responded on this host. Enter an external WSS server URL above.'
-          );
+          setMpError(null);
           return;
         }
         return client.connect().then(() => {
@@ -886,6 +916,9 @@ export default function App() {
               callsign={callsign}
               initialRoomCode={initialRoomCode}
               connectionStatus={mpStatus}
+              transportMode={mpMode}
+              authReady={authReady}
+              isSignedIn={Boolean(firebaseUser)}
               serverUrl={mpServerUrl}
               hasCustomServerUrl={mpHasCustomUrl}
               room={mpRoom}
@@ -896,10 +929,12 @@ export default function App() {
               onSelectShip={handleSelectShip}
               onCreateRoom={handleCreateRoom}
               onJoinRoom={handleJoinRoom}
+              onSignInGoogle={handleSignInForCoop}
               onToggleReady={(ready) => mpClientRef.current?.toggleReady(ready)}
               onStartMatch={() => mpClientRef.current?.startMatch()}
               onLeaveRoom={handleLeaveRoom}
               onSaveServerUrl={handleSaveMpServerUrl}
+              onUseCloudMode={handleUseCloudMode}
               onRetryConnection={handleRetryMpConnection}
               onBack={handleReturnToTitle}
             />

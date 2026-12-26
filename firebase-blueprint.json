@@ -200,6 +200,21 @@
     "/users/{userId}/private/profile": {
       "schema": { "$ref": "#/entities/PrivatePilotProfile" },
       "description": "Owner-only private cloud save for permanent upgrades and pilot stats."
+    },
+    "/coop_rooms/{roomCode}": {
+      "description": "Cloud Co-Op multiplayer room metadata gated by 5-char room code (no list allowed)."
+    },
+    "/coop_rooms/{roomCode}/players/{sessionId}": {
+      "description": "Connected pilots in a Cloud Co-Op room (owner-write per session)."
+    },
+    "/coop_rooms/{roomCode}/signals/{signalId}": {
+      "description": "Immutable WebRTC SDP/ICE signaling envelopes for peer-to-peer gameplay."
+    },
+    "/coop_rooms/{roomCode}/relay/state": {
+      "description": "Host-only fallback room state relay when WebRTC is blocked by strict NATs."
+    },
+    "/coop_rooms/{roomCode}/inputs/{inputId}": {
+      "description": "Guest-to-host input event fallback when WebRTC is blocked by strict NATs."
     }
   }
 }

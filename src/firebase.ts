@@ -84,6 +84,9 @@ export function getFriendlyFirestoreMessage(err: unknown): string {
   if (lower.includes('cancelled-popup-request')) {
     return 'Another sign-in window is already open.';
   }
+  if (lower.includes('unauthorized-domain')) {
+    return 'Add this site domain under Firebase Console -> Authentication -> Settings -> Authorized domains to enable Google Sign-In.';
+  }
   return 'Pilot Wall request failed. Please try again.';
 }
 
