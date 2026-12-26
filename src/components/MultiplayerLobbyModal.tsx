@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { ArrowLeft, Check, Copy, LogIn, Play, Users } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ArrowLeft, Check, Copy, LogIn, Play, RefreshCw, Server, Users } from 'lucide-react';
 import type { MpConnectionStatus } from '../game/multiplayerClient';
 import { MP_MAX_PLAYERS, type MpRoomSnapshot } from '../game/multiplayerTypes';
 import { SHIP_LIST, SHIP_SPECS } from '../game/ships';
@@ -11,6 +11,8 @@ interface MultiplayerLobbyModalProps {
   callsign: string;
   initialRoomCode: string;
   connectionStatus: MpConnectionStatus;
+  serverUrl: string;
+  hasCustomServerUrl: boolean;
   room: MpRoomSnapshot | null;
   localPlayerId: string | null;
   errorMessage: string | null;
@@ -22,6 +24,8 @@ interface MultiplayerLobbyModalProps {
   onToggleReady: (ready: boolean) => void;
   onStartMatch: () => void;
   onLeaveRoom: () => void;
+  onSaveServerUrl: (rawUrl: string) => void;
+  onRetryConnection: () => void;
   onBack: () => void;
 }
 
@@ -30,6 +34,8 @@ export function MultiplayerLobbyModal({
   callsign,
   initialRoomCode,
   connectionStatus,
+  serverUrl,
+  hasCustomServerUrl,
   room,
   localPlayerId,
   errorMessage,
@@ -41,10 +47,25 @@ export function MultiplayerLobbyModal({
   onToggleReady,
   onStartMatch,
   onLeaveRoom,
+  onSaveServerUrl,
+  onRetryConnection,
   onBack,
 }: MultiplayerLobbyModalProps) {
   const [joinCode, setJoinCode] = useState(initialRoomCode);
   const [copied, setCopied] = useState(false);
+  const [showServerPanel, setShowServerPanel] = useState(false);
+  const [serverDraft, setServerDraft] = useState(hasCustomServerUrl ? serverUrl : '');
+
+  useEffect(() => {
+    setJoinCode(initialRoomCode);
+  }, [initialRoomCode]);
+
+  useEffect(() => {
+    setServerDraft(hasCustomServerUrl ? serverUrl : '');
+  }, [hasCustomServerUrl, serverUrl]);
+
+  const isUnavailable = connectionStatus === 'unavailable';
+  const showServerSettings = !room && (isUnavailable || showServerPanel);
 
   const localPlayer = room?.players.find((p) => p.id === localPlayerId) ?? null;
   const isHost = Boolean(room && localPlayerId && room.hostId === localPlayerId);
@@ -94,9 +115,19 @@ export function MultiplayerLobbyModal({
             </h2>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             {connectionStatus === 'reconnecting' && (
               <span className="text-xs font-mono text-amber-400">Reconnecting...</span>
+            )}
+            {!room && (
+              <button
+                type="button"
+                onClick={() => setShowServerPanel((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#141D31] hover:bg-[#1C2842] border border-slate-700/80 text-slate-300 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+              >
+                <Server className="w-3.5 h-3.5 text-sky-400" />
+                <span className="hidden sm:inline">Server</span>
+              </button>
             )}
             <button
               type="button"
@@ -110,6 +141,77 @@ export function MultiplayerLobbyModal({
         </div>
 
         <div className="p-6 space-y-6">
+          {showServerSettings && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onSaveServerUrl(serverDraft);
+              }}
+              className={`p-4 rounded-xl border space-y-3 ${
+                isUnavailable
+                  ? 'bg-amber-950/25 border-amber-500/45'
+                  : 'bg-[#0A101D] border-slate-800'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-1">
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    {isUnavailable ? 'Multiplayer Server Not Available on This Host' : 'Multiplayer Server Endpoint'}
+                  </h3>
+                  <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
+                    {isUnavailable
+                      ? 'Static hosts like Vercel cannot run live WebSocket rooms. Deploy the included server.ts host (for example via render.yaml on Render or Railway) and enter its WSS URL below, or set VITE_MP_SERVER_URL in your hosting settings.'
+                      : 'Leave blank to use the built-in server on this host, or enter a custom WebSocket server URL.'}
+                  </p>
+                  <div className="text-[11px] font-mono text-slate-400 break-all">
+                    Current endpoint: <span className="text-sky-300">{serverUrl}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRetryConnection}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141D31] hover:bg-[#1C2842] border border-slate-700/80 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <input
+                  type="text"
+                  value={serverDraft}
+                  onChange={(e) => setServerDraft(e.target.value)}
+                  placeholder="wss://galaxy-overdrive-mp.onrender.com/ws"
+                  aria-label="Custom multiplayer WebSocket server URL"
+                  className="flex-1 px-3.5 py-2 rounded-lg bg-[#090F1C] border border-slate-700/80 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                />
+                <div className="flex items-center gap-2">
+                  {hasCustomServerUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setServerDraft('');
+                        onSaveServerUrl('');
+                      }}
+                      className="px-3 py-2 rounded-lg bg-[#141D31] hover:bg-[#1C2842] border border-slate-700/80 text-xs font-medium text-slate-300 whitespace-nowrap"
+                    >
+                      Use Default
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-xs whitespace-nowrap"
+                  >
+                    Save &amp; Connect
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
           {errorMessage && (
             <div
               role="alert"

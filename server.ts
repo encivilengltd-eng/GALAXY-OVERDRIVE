@@ -1334,9 +1334,27 @@ async function startServer(): Promise<void> {
   const isProd = process.env.NODE_ENV === 'production';
   const PORT = Number(process.env.PORT) || 3000;
 
+  const allowedOriginsRaw = process.env.ALLOWED_ORIGINS?.trim() ?? '';
+  const allowedOrigins = new Set(
+    allowedOriginsRaw
+      ? allowedOriginsRaw
+          .split(',')
+          .map((o) => o.trim().replace(/\/+$/, ''))
+          .filter(Boolean)
+      : []
+  );
+
   const app = express();
   app.disable('x-powered-by');
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', (req, res) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (allowedOrigins.size === 0) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else if (reqOrigin && allowedOrigins.has(reqOrigin.replace(/\/+$/, ''))) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, activeRooms: rooms.size });
   });
 
@@ -1345,6 +1363,13 @@ async function startServer(): Promise<void> {
     server,
     path: '/ws',
     maxPayload: 16384,
+    verifyClient:
+      allowedOrigins.size > 0
+        ? (info, cb) => {
+            const origin = (info.origin || '').replace(/\/+$/, '');
+            cb(Boolean(origin && allowedOrigins.has(origin)), 403, 'Origin not allowed');
+          }
+        : undefined,
   });
 
   wss.on('connection', (ws) => {

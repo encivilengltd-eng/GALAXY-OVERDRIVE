@@ -12,7 +12,13 @@ import { auth } from './firebase';
 import { soundEngine } from './game/audio';
 import { ARENA_H, ARENA_W, GalaxyEngine } from './game/engine';
 import { getMissionSpec } from './game/missions';
-import { MultiplayerClient, type MpConnectionStatus } from './game/multiplayerClient';
+import {
+  getActiveMpServerUrl,
+  isUsingCustomOrEnvServer,
+  MultiplayerClient,
+  saveCustomServerUrl,
+  type MpConnectionStatus,
+} from './game/multiplayerClient';
 import type { MpRoomSnapshot } from './game/multiplayerTypes';
 import { SHIP_SPECS } from './game/ships';
 import { loadProfile, saveProfile } from './game/storage';
@@ -111,6 +117,8 @@ export default function App() {
   // Co-Op Multiplayer state
   const [callsign, setCallsign] = useState<string>(() => loadInitialCallsign());
   const [mpStatus, setMpStatus] = useState<MpConnectionStatus>('disconnected');
+  const [mpServerUrl, setMpServerUrl] = useState<string>(() => getActiveMpServerUrl());
+  const [mpHasCustomUrl, setMpHasCustomUrl] = useState<boolean>(() => isUsingCustomOrEnvServer());
   const [mpRoom, setMpRoom] = useState<MpRoomSnapshot | null>(null);
   const [mpLocalPlayerId, setMpLocalPlayerId] = useState<string | null>(null);
   const [mpError, setMpError] = useState<string | null>(null);
@@ -406,7 +414,69 @@ export default function App() {
     setMpError(null);
     engineRef.current?.setScreen('MP_LOBBY');
     setScreen('MP_LOBBY');
+    void mpClientRef.current?.probeServer();
   }, []);
+
+  const handleSaveMpServerUrl = useCallback((rawUrl: string) => {
+    const client = mpClientRef.current;
+    if (!client) return;
+    soundEngine.uiClick();
+    setMpError(null);
+    try {
+      const normalized = client.setCustomServerUrl(rawUrl);
+      saveCustomServerUrl(normalized);
+      setMpServerUrl(getActiveMpServerUrl());
+      setMpHasCustomUrl(isUsingCustomOrEnvServer());
+      setMpBusy(true);
+      client
+        .connect()
+        .then(() => {
+          setMpBusy(false);
+          setMpError(null);
+        })
+        .catch((err: unknown) => {
+          setMpBusy(false);
+          setMpError(err instanceof Error ? err.message : 'Unable to reach multiplayer server.');
+        });
+    } catch (err: unknown) {
+      setMpBusy(false);
+      setMpError(err instanceof Error ? err.message : 'Invalid WebSocket server URL.');
+    }
+  }, []);
+
+  const handleRetryMpConnection = useCallback(() => {
+    const client = mpClientRef.current;
+    if (!client) return;
+    soundEngine.uiClick();
+    setMpError(null);
+    setMpBusy(true);
+    client
+      .probeServer(true)
+      .then((ok) => {
+        if (!ok) {
+          setMpBusy(false);
+          setMpError(
+            'No WebSocket multiplayer server responded on this host. Enter an external WSS server URL above.'
+          );
+          return;
+        }
+        return client.connect().then(() => {
+          setMpBusy(false);
+          setMpError(null);
+        });
+      })
+      .catch((err: unknown) => {
+        setMpBusy(false);
+        setMpError(err instanceof Error ? err.message : 'Unable to reach multiplayer server.');
+      });
+  }, []);
+
+  // Probe server health automatically when landing directly on an invite link (?room=CODE)
+  useEffect(() => {
+    if (screen === 'MP_LOBBY' && !mpRoomRef.current) {
+      void mpClientRef.current?.probeServer();
+    }
+  }, [screen]);
 
   const handleOpenPilotWall = useCallback((tab: 'leaderboard' | 'wall' | 'cloud' = 'leaderboard') => {
     soundEngine.unlock();
@@ -816,6 +886,8 @@ export default function App() {
               callsign={callsign}
               initialRoomCode={initialRoomCode}
               connectionStatus={mpStatus}
+              serverUrl={mpServerUrl}
+              hasCustomServerUrl={mpHasCustomUrl}
               room={mpRoom}
               localPlayerId={mpLocalPlayerId}
               errorMessage={mpError}
@@ -827,6 +899,8 @@ export default function App() {
               onToggleReady={(ready) => mpClientRef.current?.toggleReady(ready)}
               onStartMatch={() => mpClientRef.current?.startMatch()}
               onLeaveRoom={handleLeaveRoom}
+              onSaveServerUrl={handleSaveMpServerUrl}
+              onRetryConnection={handleRetryMpConnection}
               onBack={handleReturnToTitle}
             />
           )}

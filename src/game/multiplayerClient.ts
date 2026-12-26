@@ -11,7 +11,104 @@ import type {
 import type { PlayerSpecialId } from './missions';
 import type { ShipId } from './types';
 
-export type MpConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+export type MpConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'unavailable';
+
+const CUSTOM_SERVER_KEY = 'galaxy_overdrive_mp_server_url';
+
+export function normalizeMpServerUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let candidate = trimmed;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    const isLocal =
+      candidate.startsWith('localhost') ||
+      candidate.startsWith('127.0.0.1') ||
+      candidate.startsWith('[::1]');
+    candidate = `${isLocal ? 'ws' : 'wss'}://${candidate}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+
+  if (parsed.username || parsed.password) return null;
+  if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+  else if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+  else if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null;
+
+  // Avoid accidentally downgrading an https page to insecure ws:// unless pointing at localhost
+  const isLocalHost =
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === '[::1]';
+  if (
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    parsed.protocol === 'ws:' &&
+    !isLocalHost
+  ) {
+    parsed.protocol = 'wss:';
+  }
+
+  if (!parsed.pathname || parsed.pathname === '/') {
+    parsed.pathname = '/ws';
+  }
+
+  return parsed.toString();
+}
+
+export function getSavedCustomServerUrl(): string {
+  try {
+    return window.localStorage.getItem(CUSTOM_SERVER_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveCustomServerUrl(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    if (!trimmed) {
+      window.localStorage.removeItem(CUSTOM_SERVER_KEY);
+      return '';
+    }
+    const normalized = normalizeMpServerUrl(trimmed);
+    if (!normalized) return '';
+    window.localStorage.setItem(CUSTOM_SERVER_KEY, normalized);
+    return normalized;
+  } catch {
+    return '';
+  }
+}
+
+export function getConfiguredEnvServerUrl(): string {
+  const raw = typeof import.meta.env.VITE_MP_SERVER_URL === 'string'
+    ? import.meta.env.VITE_MP_SERVER_URL
+    : '';
+  return normalizeMpServerUrl(raw) ?? '';
+}
+
+export function getActiveMpServerUrl(): string {
+  const custom = normalizeMpServerUrl(getSavedCustomServerUrl());
+  if (custom) return custom;
+  const envUrl = getConfiguredEnvServerUrl();
+  if (envUrl) return envUrl;
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws`;
+}
+
+export function isUsingCustomOrEnvServer(): boolean {
+  return Boolean(normalizeMpServerUrl(getSavedCustomServerUrl()) || getConfiguredEnvServerUrl());
+}
 
 export interface MultiplayerClientHandlers {
   onConnectionChange?: (status: MpConnectionStatus) => void;
@@ -34,6 +131,7 @@ export class MultiplayerClient {
   private handlers: MultiplayerClientHandlers = {};
   private status: MpConnectionStatus = 'disconnected';
   private manualClose = false;
+  private hasEverConnected = false;
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
@@ -41,6 +139,8 @@ export class MultiplayerClient {
   private connectPromise: Promise<void> | null = null;
   private connectResolve: (() => void) | null = null;
   private connectReject: ((err: Error) => void) | null = null;
+  private customServerUrl: string | null = null;
+  private probePromise: Promise<boolean> | null = null;
 
   public setHandlers(handlers: MultiplayerClientHandlers): void {
     this.handlers = handlers;
@@ -50,6 +150,19 @@ export class MultiplayerClient {
     return this.status;
   }
 
+  public setCustomServerUrl(raw: string): string {
+    const normalized = raw.trim() ? normalizeMpServerUrl(raw) : '';
+    if (raw.trim() && !normalized) {
+      throw new Error('Enter a valid WebSocket URL (for example: wss://your-server.onrender.com/ws).');
+    }
+    this.customServerUrl = normalized || null;
+    this.hasEverConnected = false;
+    this.reconnectAttempts = 0;
+    this.probePromise = null;
+    this.disconnect();
+    return normalized || '';
+  }
+
   private setStatus(next: MpConnectionStatus): void {
     if (this.status === next) return;
     this.status = next;
@@ -57,16 +170,93 @@ export class MultiplayerClient {
   }
 
   private getWsUrl(): string {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws`;
+    if (this.customServerUrl) return this.customServerUrl;
+    return getActiveMpServerUrl();
   }
 
-  public connect(): Promise<void> {
+  private isSameOriginTarget(wsUrl: string): boolean {
+    try {
+      const target = new URL(wsUrl);
+      return target.host === window.location.host;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Checks whether a same-origin backend with /api/health exists before opening
+   * a WebSocket so static hosts like Vercel never spam 404 handshake errors.
+   */
+  public async probeServer(force = false): Promise<boolean> {
+    const wsUrl = this.getWsUrl();
+    if (!this.isSameOriginTarget(wsUrl)) {
+      if (this.status === 'unavailable') this.setStatus('disconnected');
+      return true;
+    }
+    if (this.probePromise && !force) return this.probePromise;
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3500);
+
+    this.probePromise = (async () => {
+      try {
+        const res = await fetch('/api/health', {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        window.clearTimeout(timer);
+        if (!res.ok) {
+          this.setStatus('unavailable');
+          return false;
+        }
+        const ct = res.headers.get('content-type') ?? '';
+        if (!ct.includes('application/json')) {
+          this.setStatus('unavailable');
+          return false;
+        }
+        const data = (await res.json()) as { ok?: unknown };
+        if (data?.ok === true) {
+          if (this.status === 'unavailable') this.setStatus('disconnected');
+          return true;
+        }
+        this.setStatus('unavailable');
+        return false;
+      } catch {
+        window.clearTimeout(timer);
+        this.setStatus('unavailable');
+        return false;
+      }
+    })();
+
+    const ok = await this.probePromise;
+    if (!ok) {
+      // Allow manual re-probe later
+      this.probePromise = null;
+    }
+    return ok;
+  }
+
+  public async connect(): Promise<void> {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return Promise.resolve();
     }
     if (this.connectPromise && this.ws && this.ws.readyState === WebSocket.CONNECTING) {
       return this.connectPromise;
+    }
+
+    const wsUrl = this.getWsUrl();
+    const sameOrigin = this.isSameOriginTarget(wsUrl);
+
+    if (sameOrigin && !this.hasEverConnected) {
+      const available = await this.probeServer();
+      if (!available) {
+        const err = new Error(
+          'Live multiplayer server is not running on this host. Connect to a WebSocket server URL below or play on a Node.js host.'
+        );
+        this.setStatus('unavailable');
+        throw err;
+      }
     }
 
     this.manualClose = false;
@@ -79,19 +269,22 @@ export class MultiplayerClient {
 
       let ws: WebSocket;
       try {
-        ws = new WebSocket(this.getWsUrl());
+        ws = new WebSocket(wsUrl);
       } catch {
-        const err = new Error('Unable to connect to the multiplayer server.');
+        const err = new Error('Unable to open connection to the multiplayer server URL.');
         this.connectPromise = null;
         this.connectResolve = null;
         this.connectReject = null;
-        this.setStatus('disconnected');
+        this.setStatus('unavailable');
         reject(err);
         return;
       }
 
       this.ws = ws;
+      let opened = false;
 
+      // Allow extra time for remote free-tier hosts (e.g., Render) to wake up.
+      const timeoutMs = sameOrigin ? 6500 : 12000;
       const timeoutId = window.setTimeout(() => {
         if (ws.readyState === WebSocket.CONNECTING) {
           ws.close();
@@ -100,12 +293,14 @@ export class MultiplayerClient {
             this.connectPromise = null;
             this.connectResolve = null;
             this.connectReject = null;
-            rej(new Error('Multiplayer server connection timed out.'));
+            rej(new Error('Multiplayer server connection timed out. Check the server URL and try again.'));
           }
         }
-      }, 6500);
+      }, timeoutMs);
 
       ws.onopen = () => {
+        opened = true;
+        this.hasEverConnected = true;
         window.clearTimeout(timeoutId);
         this.reconnectAttempts = 0;
         this.setStatus('connected');
@@ -141,7 +336,13 @@ export class MultiplayerClient {
           this.connectPromise = null;
           this.connectResolve = null;
           this.connectReject = null;
-          rej(new Error('Could not reach multiplayer server. Live Co-Op requires a WebSocket host.'));
+          rej(
+            new Error(
+              sameOrigin
+                ? 'Could not reach the multiplayer WebSocket server on this host.'
+                : `Could not reach multiplayer server at ${wsUrl}. Verify it is running and supports WSS.`
+            )
+          );
         }
       };
 
@@ -158,6 +359,11 @@ export class MultiplayerClient {
         }
         if (this.manualClose) {
           this.setStatus('disconnected');
+          return;
+        }
+        // Only auto-reconnect after a real connection succeeded so 404 hosts never spam retries.
+        if (!opened && !this.hasEverConnected) {
+          this.setStatus('unavailable');
           return;
         }
         if (this.reconnectAttempts < 5) {
